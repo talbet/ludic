@@ -1,4 +1,4 @@
-# ludic — LLM Index (Stages 1 & 2)
+# ludic — LLM Index (Stages 1–3)
 
 > Effect-native (`effect` v4), headless, deterministic TypeScript game engine.
 > JS-engine agnostic (verified on Bun and Node.js).
@@ -9,19 +9,22 @@
 - `game-engine-manifesto-implementation.md`: Full architectural manifesto.
 
 ## Subpath Exports
-- `ludic/core`: `defineGame`, `defineGameSync`, `initGame`, `advance`, `submitCommand`, `replayGame`, `serializeSnapshot`, `deserializeSnapshot`, `createSession`, `legalActionsForPlayer`, `queryActionChoices`, `inspectGame`, `projectGameSummary`, `GameError` tagged errors.
+- `ludic/core`: `defineGame`, `defineGameSync`, `initGame`, `advance`, `submitCommand`, `replayGame`, `serializeSnapshot`, `deserializeSnapshot`, `createSession`, `legalActionsForPlayer`, `queryActionChoices`, `inspectGame`, `projectGameSummary`, `Viewer`, `EventVisibility`, `GameError` tagged errors.
 - `ludic/flow`: `Flow` (`sequence`, `branch`, `until`, `repeat`, `decision`, `chance`, `transition`, `complete`), `compileFlow`, `formatFlowProgram`.
-- `ludic/actions`: `defineAction`, `querySelectionStep`, `discoverLegalPayloads`, `describeAction`.
-- `ludic/probability`: `Distribution` (`uniformInt`, `dice`, `bernoulli`, `categorical`, `product`), `ChanceService` (`seeded`, `fixed`, `replay`, `live`), `createPrngState`, `forkPrng`.
+- `ludic/actions`: `defineAction`, `querySelectionStep`, `discoverLegalPayloads`, `describeAction`, `validateSelectionPath`, `getActionJsonCodec`.
+- `ludic/probability`: `Distribution` (`uniformInt`, `dice`, `bernoulli`, `categorical`, `product`, `permutation`), `ChanceService` (`seeded`, `fixed`, `replay`, `live`), `createPrngState`, `forkPrng`.
 - `ludic/simulation`: `runRollouts`, `compareActions`, `evaluateChanceBranches`, `randomPolicy`, `firstLegalPolicy`.
+- `ludic/information`: `observeSnapshot`, `projectEventForViewer`, `projectEventsForViewer`, `sanitizeErrorForViewer`, `observingRandomPolicy`, `toSimulationPolicy`, `verifyDeterminizationConsistency`, `runBeliefRollouts`, `compareActionsFromObservation`.
 - `ludic/devtools`: `createInspectorSession`.
 - `ludic/devtools/cli`: `runInteractiveCli`.
 - `ludic/examples/tic-tac-toe`: `TicTacToeGame`.
 - `ludic/examples/cant-stop`: `CantStopGame`, `makeCantStopGame`, `computeLegalPairings`, `exactBustProbability`, `exactNextRollAnalysis`, `cantStopThresholdPolicy`, `evaluateCantStopUtility`.
+- `ludic/examples/love-letter`: `LoveLetterGame`, `makeLoveLetterGame`, `loveLetterBeliefSampler`, `loveLetterHeuristicPolicy`, `evaluateLoveLetterUtility`, `observeLoveLetterWorld`.
 
 ## Core Invariants
 1. Never store closures, generators, or fibers in `Snapshot.world`; all game state must satisfy `worldSchema` (JSON-serializable).
 2. All `Flow` instruction IDs and registry IDs (`actions`, `decisions`, `predicates`, `transitions`, `distributions`, `chanceHandlers`) are validated at `defineGame`.
 3. Every invalid command fails with a typed `Schema.TaggedError` and leaves the `Snapshot` unchanged.
-4. `Chance` instructions always run through `ChanceService` and emit `ChanceRecord`s so live, seeded, and fixed games replay identically via `replayGame`.
-5. Simulations always serialize/deserialize into isolated snapshots with forked PRNG streams and never mutate live state.
+4. `Chance` instructions always run through `ChanceService` and emit `ChanceRecord`s (with `nextRandomState`) so live, seeded, and fixed games replay identically via `replayGame`.
+5. Simulations always clone into isolated snapshots with forked PRNG streams and never mutate live state.
+6. Hidden-information games enforce visibility across observations, legal actions, events, errors, and simulations; `runBeliefRollouts` and `compareActionsFromObservation` accept only `PlayerObservation` + an explicit `BeliefSampler` and fail with `MissingBeliefModelError` rather than falling back to privileged state.

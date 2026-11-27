@@ -1,4 +1,4 @@
-# Ludic Developer Guide (Stages 1 & 2)
+# Ludic Developer Guide (Stages 1–3)
 
 Ludic is an Effect-native (`effect` v4), headless, deterministic TypeScript framework for decision-driven games.
 
@@ -15,6 +15,7 @@ Every game is composed from five explicit, serializable primitives:
    - `ChanceService.replay(records)` — Strict replay verification against recorded `ChanceRecord`s.
    - `ChanceService.live` — Live randomness that still emits `ChanceRecord`s for exact replay.
 5. **Simulation & Inspection (`runRollouts`, `evaluateChanceBranches`, `compareActions`, `createInspectorSession`)** — Isolated rollout cloning from any snapshot, exact finite probability-branch evaluation, paired-sample candidate action comparison with 95% confidence intervals, and a zero-UI universal inspector protocol + interactive CLI.
+6. **Information Boundaries & Belief Sampling (`ludic/information`)** — Explicit `Viewer` (`Player`, `Public`, `Privileged`), `EventVisibility` log redaction, `sanitizeErrorForViewer`, observation-only `ObservingAgentPolicy`, and information-safe `BeliefSampler` rollouts (`runBeliefRollouts`, `compareActionsFromObservation`) that never read live hidden state.
 
 ## Defining a Game
 
@@ -73,9 +74,13 @@ bun run play:ttt
 
 # Play Can't Stop (with exact bust probabilities and rollout EV analysis)
 bun run play:cant-stop
+
+# Play Love Letter (with player/public/privileged view switching & belief-sampled EV)
+bun run play:love-letter
 ```
 
 ## Reference Games
 
 - **Stage 1 — Tic-tac-toe** (`ludic/examples/tic-tac-toe`): Minimal complete decision loop, progressive dependent `(row -> col)` selections, win/draw transitions, snapshot recovery, and deterministic replay.
 - **Stage 2 — Can't Stop** (`ludic/examples/cant-stop`): Push-your-luck repeated decisions, explicit `4d6` `Chance` instruction (`1,296` exact outcomes), official dice-pairing and 3-runner cap rules, exact next-roll bust probability via `evaluateChanceBranches`, and paired Monte Carlo rollouts comparing `rollAgain` vs `stop`.
+- **Stage 3 — Love Letter** (`ludic/examples/love-letter`): Hidden deck & private hands, asymmetric Priest/Baron/King observations, redacted event logs, error sanitization, Countess & Handmaid rules, and zero-leakage belief-sampled rollouts via `loveLetterBeliefSampler`.

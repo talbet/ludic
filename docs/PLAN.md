@@ -69,9 +69,29 @@ This plan translates [game-engine-manifesto-implementation.md](../game-engine-ma
 
 ---
 
-## Stage 3 — Information Boundaries & Hidden State (Next)
-**Reference game:** Love Letter (reduced original fixture)
-- Player-specific observation projections (`observe(snapshot, viewer)`), hidden event redaction, error-message sanitization, information-safe `BeliefSampler`, and information-leakage conformance tests.
+## Stage 3 — Information Boundaries & Hidden State (Implemented in this milestone)
+**Reference game:** Love Letter (`ludic/examples/love-letter`)
+
+### Deliverables
+1. **Information & Visibility Layer (`src/information/`)**:
+   - `Viewer` (`Viewer.player(id)`, `Viewer.public`, `Viewer.privileged`) and `EventVisibility` (`Public`, `Players`, `Privileged` with optional `redactedPayload`).
+   - `InformationPolicy<S, Obs>` on `GameDefinition`: `hasHiddenState`, `observeWorld`, `formatObservation`, `projectEvent`, `sanitizeError`.
+   - `observeSnapshot`: projects state, pending windows, legal actions, and event logs per viewer — never leaking `world`, `randomState`, `frames`, other players' legal actions, or hidden `ChanceResolved` outcomes.
+   - `sanitizeErrorForViewer`: prevents hidden-state or participant leakage through error channels.
+   - `ObservingAgentPolicy<Obs>` (`observingRandomPolicy`, `toSimulationPolicy`): observation-only agent protocol.
+   - `BeliefSampler<S, Obs>`, `verifyDeterminizationConsistency`, `runBeliefRollouts`, and `compareActionsFromObservation`: information-safe rollouts taking only `PlayerObservation<Obs>`, failing explicitly with `MissingBeliefModelError` if no belief model is supplied and `InconsistentBeliefError` if a sampled world contradicts the viewer's observation.
+2. **Permutation Chance Distribution (`src/probability/`)**:
+   - `Distribution.permutation` for unbiased Fisher-Yates shuffling with exact multiset schema validation and bounded enumeration, plus `ChanceHandlerSpec.chanceEventVisibility` to redact secret shuffles/draws from player and public logs while keeping replay deterministic.
+3. **Reference Game & Inspector Views (`src/examples/love-letter.ts`, `src/devtools/`)**:
+   - Complete 16-card Love Letter (Guard, Priest, Baron, Handmaid, Prince, King, Countess, Princess, burned card, 2p face-up removal, asymmetric Priest/Baron/King knowledge, showdown tiebreakers) plus `loveLetterBeliefSampler` and `loveLetterHeuristicPolicy`.
+   - Universal Inspector `observe(viewer)`, `eventsFor(viewer)`, `evaluateActionsFromObservation`, `runBeliefRollouts`, and CLI `view <privileged|public|playerId|auto>` perspective switching (`bun run play:love-letter`).
+
+### Verification Criteria
+- Player/Public observations never contain deck order, burned card, opponents' hands, `randomState`, or off-turn legal actions.
+- Asymmetric Priest/Baron/King events reveal secrets only to authorized participants and redact them for others.
+- Error sanitization strips hidden window IDs and participant lists for non-privileged viewers.
+- Information-safe belief rollouts produce bit-for-bit identical output across two worlds differing only in hidden state unavailable to the viewer, reject missing belief models (`MissingBeliefModelError`), and reject inconsistent determinizations (`InconsistentBeliefError`).
+- Full Love Letter games replay identically via `replayGame` across Bun and Node.js.
 
 ## Stage 4 — Collective & Simultaneous Decisions
 **Reference games:** Modern Art (auctions), 7 Wonders-style drafting
