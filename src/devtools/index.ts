@@ -4,9 +4,10 @@ import {
   inspectGame,
   projectGameSummary,
   type GameDefinition,
-  type GameManifest
+  type GameManifest,
+  type SafeErrorView
 } from "../core/definition.js"
-import type { GameError } from "../core/errors.js"
+import { MissingBeliefModelError, type GameError } from "../core/errors.js"
 import {
   legalActionsForPlayer,
   queryActionChoices,
@@ -19,14 +20,27 @@ import {
   type CommandAcknowledgement,
   type GameSession
 } from "../core/session.js"
-import type {
-  Command,
-  DecisionWindow,
-  GameEvent,
-  Json,
-  ReplayLog,
-  Snapshot
+import {
+  Viewer,
+  type Command,
+  type DecisionWindow,
+  type GameEvent,
+  type Json,
+  type ReplayLog,
+  type Snapshot
 } from "../core/types.js"
+import {
+  compareActionsFromObservation,
+  observeSnapshot,
+  projectEventsForViewer,
+  runBeliefRollouts,
+  sanitizeErrorForViewer,
+  type BeliefCompareResult,
+  type BeliefRolloutSummary,
+  type BeliefSampler,
+  type ObservingAgentPolicy,
+  type PlayerObservation
+} from "../information/index.js"
 import type { ChanceService } from "../probability/index.js"
 import {
   compareActions,
@@ -47,7 +61,7 @@ export interface InspectorView<S> {
   readonly pendingWindows: readonly DecisionWindow[]
   readonly activePlayer: string | null
   readonly legalActions: readonly LegalActionGroup[]
-  readonly outcome: ReturnType<NonNullable<GameDefinition<S>["getOutcome"]>> | null
+  readonly outcome: ReturnType<NonNullable<GameDefinition<S, any>["getOutcome"]>> | null
   readonly eventCount: number
 }
 
@@ -62,13 +76,18 @@ export interface InspectorReplayVerification {
   readonly worldEqual: boolean
 }
 
-export interface InspectorSession<S> {
-  readonly game: GameDefinition<S>
-  readonly session: GameSession<S>
+export interface InspectorSession<S, Obs = S> {
+  readonly game: GameDefinition<S, Obs>
+  readonly session: GameSession<S, Obs>
   readonly manifest: () => GameManifest
   readonly summary: () => string
+  /** Privileged view exposing authoritative world state (for developer tooling). */
   readonly view: (playerId?: string) => Effect.Effect<InspectorView<S>>
+  /** Information-safe projected observation for Player, Public, or Privileged viewers. */
+  readonly observe: (viewer: Viewer) => Effect.Effect<PlayerObservation<Obs>>
   readonly events: (limit?: number) => Effect.Effect<readonly GameEvent[]>
+  readonly eventsFor: (viewer: Viewer, limit?: number) => Effect.Effect<readonly GameEvent[]>
+  readonly sanitizeError: (error: GameError, viewer: Viewer) => SafeErrorView
   readonly queryChoices: (
     windowId: string,
     playerId: string,
@@ -94,7 +113,17 @@ export interface InspectorSession<S> {
     readonly maxDecisions?: number
     readonly policy?: AgentPolicy<S>
     readonly evaluate?: (snapshot: Snapshot<S>, playerId: string) => number
+    readonly privileged?: boolean
   }) => Effect.Effect<CompareActionsResult | null, GameError>
+  readonly evaluateActionsFromObservation: (options: {
+    readonly playerId: string
+    readonly belief?: BeliefSampler<S, Obs>
+    readonly samples?: number
+    readonly baseSeed?: number
+    readonly maxDecisions?: number
+    readonly policy?: ObservingAgentPolicy<Obs>
+    readonly evaluate?: (snapshot: Snapshot<S>, playerId: string) => number
+  }) => Effect.Effect<BeliefCompareResult | null, GameError>
   readonly runRollouts: (options: {
     readonly perspectivePlayerId: string
     readonly samples?: number
@@ -102,11 +131,21 @@ export interface InspectorSession<S> {
     readonly maxDecisions?: number
     readonly policy?: AgentPolicy<S>
     readonly evaluate?: (snapshot: Snapshot<S>, playerId: string) => number
+    readonly privileged?: boolean
   }) => Effect.Effect<RolloutSummary, GameError>
+  readonly runBeliefRollouts: (options: {
+    readonly playerId: string
+    readonly belief?: BeliefSampler<S, Obs>
+    readonly samples?: number
+    readonly baseSeed?: number
+    readonly maxDecisions?: number
+    readonly policy?: ObservingAgentPolicy<Obs>
+    readonly evaluate?: (snapshot: Snapshot<S>, playerId: string) => number
+  }) => Effect.Effect<BeliefRolloutSummary, GameError>
 }
 
 const defaultEvaluator =
-  <S>(game: GameDefinition<S>) =>
+  <S, Obs>(game: GameDefinition<S, Obs>) =>
   (snapshot: Snapshot<S>, playerId: string): number => {
     if (!game.getOutcome) return 0
     const outcome = game.getOutcome(snapshot.world)
@@ -115,13 +154,13 @@ const defaultEvaluator =
     return 0
   }
 
-export const createInspectorSession = <S>(
-  game: GameDefinition<S>,
+export const createInspectorSession = <S, Obs = S>(
+  game: GameDefinition<S, Obs>,
   options: {
     readonly seed?: number
     readonly initialWorld?: S
   } = {}
-): Effect.Effect<InspectorSession<S>, GameError, ChanceService> =>
+): Effect.Effect<InspectorSession<S, Obs>, GameError, ChanceService> =>
   Effect.gen(function* () {
     const session = yield* createSession(game, options)
     let commandCounter = 0
@@ -164,12 +203,35 @@ export const createInspectorSession = <S>(
         }
       })
 
+    const observe = (viewer: Viewer): Effect.Effect<PlayerObservation<Obs>> =>
+      Effect.gen(function* () {
+        const snapshot = yield* session.getSnapshot()
+        const allEvents = yield* session.getEvents()
+        return observeSnapshot(game, snapshot, viewer, allEvents)
+      })
+
     const events = (limit?: number): Effect.Effect<readonly GameEvent[]> =>
       session.getEvents().pipe(
         Effect.map((list) =>
           limit !== undefined && limit >= 0 ? list.slice(-limit) : list
         )
       )
+
+    const eventsFor = (
+      viewer: Viewer,
+      limit?: number
+    ): Effect.Effect<readonly GameEvent[]> =>
+      session.getEvents().pipe(
+        Effect.map((list) => {
+          const projected = projectEventsForViewer(game, list, viewer)
+          return limit !== undefined && limit >= 0
+            ? projected.slice(-limit)
+            : projected
+        })
+      )
+
+    const sanitizeError = (error: GameError, viewer: Viewer): SafeErrorView =>
+      sanitizeErrorForViewer(game, error, viewer)
 
     const queryChoices = (
       windowId: string,
@@ -185,7 +247,7 @@ export const createInspectorSession = <S>(
           )
         )
 
-    const submit: InspectorSession<S>["submit"] = (input) => {
+    const submit: InspectorSession<S, Obs>["submit"] = (input) => {
       commandCounter++
       const cmd: Command = {
         id: input.id ?? `inspector-cmd-${commandCounter}`,
@@ -228,8 +290,14 @@ export const createInspectorSession = <S>(
         }
       })
 
-    const evaluateActions: InspectorSession<S>["evaluateActions"] = (opts = {}) =>
+    const evaluateActions: InspectorSession<S, Obs>["evaluateActions"] = (opts = {}) =>
       Effect.gen(function* () {
+        if (game.information?.hasHiddenState && !opts.privileged) {
+          return yield* new MissingBeliefModelError({
+            gameId: game.id,
+            message: `Game "${game.id}" has hidden information; use evaluateActionsFromObservation with a BeliefSampler or pass privileged: true explicitly.`
+          })
+        }
         const snapshot = yield* session.getSnapshot()
         const win = snapshot.pending[0]
         if (!win) return null
@@ -245,11 +313,49 @@ export const createInspectorSession = <S>(
         })
       })
 
-    const runRolloutsFn: InspectorSession<S>["runRollouts"] = (opts) =>
+    const evaluateActionsFromObservationFn: InspectorSession<
+      S,
+      Obs
+    >["evaluateActionsFromObservation"] = (opts) =>
       Effect.gen(function* () {
+        const obs = yield* observe(Viewer.player(opts.playerId))
+        const win = obs.pendingWindows[0]
+        if (!win) return null
+        return yield* compareActionsFromObservation(game, obs, {
+          windowId: win.windowId,
+          ...(opts.belief ? { belief: opts.belief } : {}),
+          samples: opts.samples ?? 100,
+          baseSeed: opts.baseSeed ?? 12345,
+          maxDecisions: opts.maxDecisions ?? 200,
+          ...(opts.policy ? { policy: opts.policy } : {}),
+          evaluate: opts.evaluate ?? defaultEvaluator(game)
+        })
+      })
+
+    const runRolloutsFn: InspectorSession<S, Obs>["runRollouts"] = (opts) =>
+      Effect.gen(function* () {
+        if (game.information?.hasHiddenState && !opts.privileged) {
+          return yield* new MissingBeliefModelError({
+            gameId: game.id,
+            message: `Game "${game.id}" has hidden information; use runBeliefRollouts with a BeliefSampler or pass privileged: true explicitly.`
+          })
+        }
         const snapshot = yield* session.getSnapshot()
         return yield* runRollouts(game, snapshot, {
           perspectivePlayerId: opts.perspectivePlayerId,
+          samples: opts.samples ?? 100,
+          baseSeed: opts.baseSeed ?? 12345,
+          maxDecisions: opts.maxDecisions ?? 200,
+          ...(opts.policy ? { policy: opts.policy } : {}),
+          evaluate: opts.evaluate ?? defaultEvaluator(game)
+        })
+      })
+
+    const runBeliefRolloutsFn: InspectorSession<S, Obs>["runBeliefRollouts"] = (opts) =>
+      Effect.gen(function* () {
+        const obs = yield* observe(Viewer.player(opts.playerId))
+        return yield* runBeliefRollouts(game, obs, {
+          ...(opts.belief ? { belief: opts.belief } : {}),
           samples: opts.samples ?? 100,
           baseSeed: opts.baseSeed ?? 12345,
           maxDecisions: opts.maxDecisions ?? 200,
@@ -264,7 +370,10 @@ export const createInspectorSession = <S>(
       manifest,
       summary,
       view,
+      observe,
       events,
+      eventsFor,
+      sanitizeError,
       queryChoices,
       submit,
       exportSnapshot: () => session.exportSnapshot(),
@@ -272,6 +381,8 @@ export const createInspectorSession = <S>(
       getReplayLog: () => session.getReplayLog(),
       verifyReplay,
       evaluateActions,
-      runRollouts: runRolloutsFn
+      evaluateActionsFromObservation: evaluateActionsFromObservationFn,
+      runRollouts: runRolloutsFn,
+      runBeliefRollouts: runBeliefRolloutsFn
     }
   })

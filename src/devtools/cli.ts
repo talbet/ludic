@@ -1,16 +1,21 @@
 import * as readline from "node:readline/promises"
 import { stdin as input, stdout as output } from "node:process"
-import { Effect } from "effect"
+import { Cause, Effect, Option } from "effect"
 import type { GameDefinition } from "../core/definition.js"
-import type { Json } from "../core/types.js"
+import type { GameError } from "../core/errors.js"
+import { Viewer, type Json } from "../core/types.js"
+import type { BeliefSampler, ObservingAgentPolicy } from "../information/index.js"
 import { ChanceService } from "../probability/index.js"
 import type { AgentPolicy } from "../simulation/index.js"
 import { createInspectorSession } from "./index.js"
 
-export interface CliOptions<S> {
+export interface CliOptions<S, Obs = S> {
   readonly seed?: number
   readonly policy?: AgentPolicy<S>
+  readonly observingPolicy?: ObservingAgentPolicy<Obs>
+  readonly belief?: BeliefSampler<S, Obs>
   readonly evaluate?: (snapshot: { readonly world: S }, playerId: string) => number
+  readonly initialViewer?: Viewer
 }
 
 const HELP_TEXT = [
@@ -18,22 +23,24 @@ const HELP_TEXT = [
   "  <number>                    Execute the numbered legal action",
   "  select <actionId>           Walk progressive selection steps for an action",
   "  submit <actionId> [json]    Submit an action with an explicit JSON payload",
+  "  view <privileged|public|playerId|auto>",
+  "                              Switch observation perspective (hidden-info safe)",
   "  state                       Show current formatted state and pending windows",
-  "  events [n]                  Show last n events (default 10)",
+  "  events [n]                  Show last n events visible to current viewer (default 10)",
   "  ir                          Show compact derived game IR summary",
   "  schema <actionId>           Print JSON Schema for an action's parameters",
   "  snapshot                    Export JSON snapshot of the current game state",
   "  restore <json>              Restore game state from an exported JSON snapshot",
   "  replay                      Verify full deterministic replay equivalence",
-  "  ev [samples]                Compare legal actions with paired Monte Carlo rollouts",
-  "  rollout [samples]           Run isolated Monte Carlo rollouts from current state",
+  "  ev [samples]                Compare legal actions with paired rollouts (belief-sampled for hidden info)",
+  "  rollout [samples]           Run isolated rollouts from current state",
   "  help                        Show this help",
   "  quit                        Exit the inspector"
 ].join("\n")
 
-export const runInteractiveCli = async <S>(
-  game: GameDefinition<S>,
-  options: CliOptions<S> = {}
+export const runInteractiveCli = async <S, Obs = S>(
+  game: GameDefinition<S, Obs>,
+  options: CliOptions<S, Obs> = {}
 ): Promise<void> => {
   const chanceLayer = ChanceService.seeded
   const inspector = await Effect.runPromise(
@@ -41,6 +48,27 @@ export const runInteractiveCli = async <S>(
       ...(options.seed !== undefined ? { seed: options.seed } : {})
     }).pipe(Effect.provide(chanceLayer))
   )
+
+  const hasHidden = game.information?.hasHiddenState ?? false
+  // For hidden-info games, default to "auto" (follow active player's safe view) unless overridden
+  let viewerMode: "auto" | Viewer =
+    options.initialViewer ?? (hasHidden ? "auto" : Viewer.privileged)
+
+  const resolveCurrentViewer = async (): Promise<Viewer> => {
+    if (viewerMode !== "auto") return viewerMode
+    const snap = await Effect.runPromise(inspector.session.getSnapshot())
+    const active = snap.pending[0]?.participants[0]
+    return active ? Viewer.player(active) : Viewer.public
+  }
+
+  const formatFailure = (cause: Cause.Cause<GameError>, viewer: Viewer): string => {
+    const errOpt = Cause.findErrorOption(cause)
+    if (Option.isSome(errOpt)) {
+      const safe = inspector.sanitizeError(errOpt.value, viewer)
+      return `${safe.code}: ${safe.message}`
+    }
+    return viewer._tag === "Privileged" ? String(cause) : "Request failed"
+  }
 
   const rl = readline.createInterface({ input, output })
   const lineIterator = rl[Symbol.asyncIterator]()
@@ -51,16 +79,24 @@ export const runInteractiveCli = async <S>(
   }
 
   const printView = async () => {
-    const v = await Effect.runPromise(inspector.view())
-    console.log("\n" + "=".repeat(60))
-    console.log(`${v.gameId} v${v.gameVersion} | status=${v.status} | rev=${v.revision} | t=${v.logicalTime}`)
-    console.log("-".repeat(60))
-    console.log(v.formattedWorld)
+    const viewer = await resolveCurrentViewer()
+    const obs = await Effect.runPromise(inspector.observe(viewer))
+    const viewerLabel =
+      viewer._tag === "Player"
+        ? `player:${viewer.playerId}`
+        : viewer._tag.toLowerCase()
 
-    if (v.status === "finished") {
+    console.log("\n" + "=".repeat(60))
+    console.log(
+      `${obs.gameId} v${obs.gameVersion} | view=${viewerLabel} | status=${obs.status} | rev=${obs.revision} | t=${obs.logicalTime}`
+    )
+    console.log("-".repeat(60))
+    console.log(obs.formattedObservation)
+
+    if (obs.status === "finished") {
       console.log("-".repeat(60))
-      console.log(`GAME FINISHED: ${v.outcome?.summary ?? "Done"}`)
-      return v
+      console.log(`GAME FINISHED: ${obs.outcome?.summary ?? "Done"}`)
+      return { obs, viewer, flat: [] as const }
     }
 
     console.log("-".repeat(60))
@@ -72,13 +108,20 @@ export const runInteractiveCli = async <S>(
       readonly label: string
     }[] = []
 
-    if (v.activePlayer) {
-      console.log(`Pending decision for ${v.activePlayer}:`)
-      for (const group of v.legalActions) {
+    const actingPlayer =
+      viewer._tag === "Player"
+        ? viewer.playerId
+        : viewer._tag === "Privileged"
+          ? obs.pendingWindows[0]?.participants[0] ?? null
+          : null
+
+    if (actingPlayer && obs.legalActions.length > 0) {
+      console.log(`Pending decision for ${actingPlayer}:`)
+      for (const group of obs.legalActions) {
         for (const p of group.payloads) {
           flat.push({
             windowId: group.windowId,
-            playerId: v.activePlayer,
+            playerId: actingPlayer,
             actionId: group.actionId,
             payload: p.payload,
             label: `${group.actionId} ${p.label}`
@@ -88,15 +131,20 @@ export const runInteractiveCli = async <S>(
       flat.forEach((choice, idx) => {
         console.log(`  [${idx + 1}] ${choice.label}`)
       })
+    } else if (obs.pendingWindows.length > 0) {
+      console.log(
+        `Waiting on: ${obs.pendingWindows.map((w) => w.participants.join(",")).join("; ")} (no actions for ${viewerLabel})`
+      )
     }
-    return { view: v, flat }
+
+    return { obs, viewer, flat }
   }
 
   console.log(`Ludic Universal Inspector — ${game.id} v${game.version}`)
   console.log(`Type "help" for commands.\n`)
 
   try {
-    let lastFlat: {
+    let lastFlat: readonly {
       readonly windowId: string
       readonly playerId: string
       readonly actionId: string
@@ -106,7 +154,7 @@ export const runInteractiveCli = async <S>(
 
     const refresh = async () => {
       const res = await printView()
-      lastFlat = "flat" in res ? res.flat : []
+      lastFlat = res.flat
     }
 
     await refresh()
@@ -126,6 +174,25 @@ export const runInteractiveCli = async <S>(
 
       if (cmd === "help" || cmd === "?") {
         console.log(HELP_TEXT)
+        continue
+      }
+
+      if (cmd === "view") {
+        if (!argText) {
+          const cur = await resolveCurrentViewer()
+          console.log(`Current viewer: ${JSON.stringify(cur)} (mode=${viewerMode === "auto" ? "auto" : "fixed"})`)
+          continue
+        }
+        if (argText === "auto") {
+          viewerMode = "auto"
+        } else if (argText === "privileged") {
+          viewerMode = Viewer.privileged
+        } else if (argText === "public") {
+          viewerMode = Viewer.public
+        } else {
+          viewerMode = Viewer.player(argText)
+        }
+        await refresh()
         continue
       }
 
@@ -152,8 +219,9 @@ export const runInteractiveCli = async <S>(
 
       if (cmd === "events") {
         const n = rest[0] ? Number(rest[0]) : 10
+        const viewer = await resolveCurrentViewer()
         const evs = await Effect.runPromise(
-          inspector.events(Number.isFinite(n) && n > 0 ? n : 10)
+          inspector.eventsFor(viewer, Number.isFinite(n) && n > 0 ? n : 10)
         )
         for (const e of evs) {
           console.log(`  #${e.seq} [t=${e.logicalTime}] ${e.type}: ${JSON.stringify(e.payload)}`)
@@ -162,19 +230,29 @@ export const runInteractiveCli = async <S>(
       }
 
       if (cmd === "snapshot") {
+        const viewer = await resolveCurrentViewer()
+        if (hasHidden && viewer._tag !== "Privileged") {
+          console.log('Snapshot export requires privileged view (run "view privileged" first).')
+          continue
+        }
         const snap = await Effect.runPromise(inspector.exportSnapshot())
         console.log(snap)
         continue
       }
 
       if (cmd === "restore") {
+        const viewer = await resolveCurrentViewer()
+        if (hasHidden && viewer._tag !== "Privileged") {
+          console.log('Snapshot restore requires privileged view (run "view privileged" first).')
+          continue
+        }
         if (!argText) {
           console.log("Usage: restore <json>")
           continue
         }
         const exit = await Effect.runPromiseExit(inspector.restoreSnapshot(argText))
         if (exit._tag === "Failure") {
-          console.log(`Restore failed: ${String(exit.cause)}`)
+          console.log(`Restore failed: ${formatFailure(exit.cause, viewer)}`)
         } else {
           console.log("Snapshot restored.")
           await refresh()
@@ -183,9 +261,10 @@ export const runInteractiveCli = async <S>(
       }
 
       if (cmd === "replay") {
+        const viewer = await resolveCurrentViewer()
         const exit = await Effect.runPromiseExit(inspector.verifyReplay())
         if (exit._tag === "Failure") {
-          console.log(`Replay verification failed: ${String(exit.cause)}`)
+          console.log(`Replay verification failed: ${formatFailure(exit.cause, viewer)}`)
         } else {
           console.log(JSON.stringify(exit.value, null, 2))
         }
@@ -194,19 +273,68 @@ export const runInteractiveCli = async <S>(
 
       if (cmd === "ev") {
         const samples = rest[0] ? Number(rest[0]) : 50
+        const count = Number.isFinite(samples) && samples > 0 ? samples : 50
+        const viewer = await resolveCurrentViewer()
+
+        if (hasHidden) {
+          if (viewer._tag === "Public") {
+            console.log(
+              'Belief EV analysis requires a player view (run "view <playerId>" or "view auto" first); refusing to use private player observations from public view.'
+            )
+            continue
+          }
+          const targetPlayer =
+            viewer._tag === "Player"
+              ? viewer.playerId
+              : (await Effect.runPromise(inspector.view())).activePlayer
+          if (!targetPlayer) {
+            console.log("No active player decision to evaluate.")
+            continue
+          }
+          const exit = await Effect.runPromiseExit(
+            inspector.evaluateActionsFromObservation({
+              playerId: targetPlayer,
+              ...(options.belief ? { belief: options.belief } : {}),
+              samples: count,
+              ...(options.observingPolicy ? { policy: options.observingPolicy } : {}),
+              ...(options.evaluate ? { evaluate: options.evaluate } : {})
+            })
+          )
+          if (exit._tag === "Failure") {
+            console.log(`EV analysis failed: ${formatFailure(exit.cause, viewer)}`)
+          } else if (exit.value === null) {
+            console.log("No open decision window to evaluate.")
+          } else {
+            console.log(
+              `Information-safe belief rollout comparison for ${exit.value.playerId} (${count} samples, belief=${exit.value.beliefModel}):`
+            )
+            for (const c of exit.value.candidates) {
+              const s = c.summary.stats
+              const wr =
+                c.summary.winRate !== null
+                  ? ` | winRate=${(c.summary.winRate * 100).toFixed(1)}%`
+                  : ""
+              console.log(
+                `  ${c.label}: mean=${s.mean.toFixed(3)} ± ${(1.96 * s.standardError).toFixed(3)} (95% CI [${s.ci95Low.toFixed(3)}, ${s.ci95High.toFixed(3)}])${wr}`
+              )
+            }
+          }
+          continue
+        }
+
         const exit = await Effect.runPromiseExit(
           inspector.evaluateActions({
-            samples: Number.isFinite(samples) && samples > 0 ? samples : 50,
+            samples: count,
             ...(options.policy ? { policy: options.policy } : {}),
             ...(options.evaluate ? { evaluate: options.evaluate } : {})
           })
         )
         if (exit._tag === "Failure") {
-          console.log(`EV analysis failed: ${String(exit.cause)}`)
+          console.log(`EV analysis failed: ${formatFailure(exit.cause, viewer)}`)
         } else if (exit.value === null) {
           console.log("No open decision window to evaluate.")
         } else {
-          console.log(`Paired rollout comparison for ${exit.value.playerId} (${samples} samples, shared seeds):`)
+          console.log(`Paired rollout comparison for ${exit.value.playerId} (${count} samples, shared seeds):`)
           for (const c of exit.value.candidates) {
             const s = c.summary.stats
             const wr =
@@ -223,6 +351,50 @@ export const runInteractiveCli = async <S>(
 
       if (cmd === "rollout") {
         const samples = rest[0] ? Number(rest[0]) : 50
+        const count = Number.isFinite(samples) && samples > 0 ? samples : 50
+        const viewer = await resolveCurrentViewer()
+
+        if (hasHidden) {
+          if (viewer._tag === "Public") {
+            console.log(
+              'Belief rollouts require a player view (run "view <playerId>" or "view auto" first); refusing to use private player observations from public view.'
+            )
+            continue
+          }
+          const targetPlayer =
+            viewer._tag === "Player"
+              ? viewer.playerId
+              : (await Effect.runPromise(inspector.view())).activePlayer
+          if (!targetPlayer) {
+            console.log("No player perspective available for belief rollouts.")
+            continue
+          }
+          const exit = await Effect.runPromiseExit(
+            inspector.runBeliefRollouts({
+              playerId: targetPlayer,
+              ...(options.belief ? { belief: options.belief } : {}),
+              samples: count,
+              ...(options.observingPolicy ? { policy: options.observingPolicy } : {}),
+              ...(options.evaluate ? { evaluate: options.evaluate } : {})
+            })
+          )
+          if (exit._tag === "Failure") {
+            console.log(`Rollout failed: ${formatFailure(exit.cause, viewer)}`)
+          } else {
+            const r = exit.value
+            const s = r.stats
+            const wr =
+              r.winRate !== null ? ` | winRate=${(r.winRate * 100).toFixed(1)}%` : ""
+            console.log(
+              `Information-safe belief rollouts for ${r.perspectivePlayerId} (${s.samples} samples, belief=${r.assumptions.beliefModel}, policy=${r.assumptions.defaultPolicy}):`
+            )
+            console.log(
+              `  mean=${s.mean.toFixed(3)} ± ${(1.96 * s.standardError).toFixed(3)} (95% CI [${s.ci95Low.toFixed(3)}, ${s.ci95High.toFixed(3)}])${wr} | completed=${r.completedSamples}, truncated=${r.truncatedSamples}`
+            )
+          }
+          continue
+        }
+
         const v = await Effect.runPromise(inspector.view())
         const perspective = v.activePlayer ?? v.outcome?.winner
         if (!perspective) {
@@ -232,13 +404,13 @@ export const runInteractiveCli = async <S>(
         const exit = await Effect.runPromiseExit(
           inspector.runRollouts({
             perspectivePlayerId: perspective,
-            samples: Number.isFinite(samples) && samples > 0 ? samples : 50,
+            samples: count,
             ...(options.policy ? { policy: options.policy } : {}),
             ...(options.evaluate ? { evaluate: options.evaluate } : {})
           })
         )
         if (exit._tag === "Failure") {
-          console.log(`Rollout failed: ${String(exit.cause)}`)
+          console.log(`Rollout failed: ${formatFailure(exit.cause, viewer)}`)
         } else {
           const r = exit.value
           const s = r.stats
@@ -255,10 +427,17 @@ export const runInteractiveCli = async <S>(
       }
 
       if (cmd === "submit") {
-        const v = await Effect.runPromise(inspector.view())
-        const win = v.pendingWindows[0]
-        if (!win || !v.activePlayer) {
-          console.log("No pending decision window.")
+        const viewer = await resolveCurrentViewer()
+        const obs = await Effect.runPromise(inspector.observe(viewer))
+        const win = obs.pendingWindows[0]
+        const playerId =
+          viewer._tag === "Player"
+            ? viewer.playerId
+            : viewer._tag === "Privileged"
+              ? win?.participants[0] ?? null
+              : null
+        if (!win || !playerId) {
+          console.log("No pending decision window available for current viewer.")
           continue
         }
         const match = /^submit\s+(\S+)(?:\s+([\s\S]*))?$/.exec(rawLine)
@@ -281,14 +460,14 @@ export const runInteractiveCli = async <S>(
           inspector
             .submit({
               windowId: win.windowId,
-              playerId: v.activePlayer,
+              playerId,
               actionId,
               payload
             })
             .pipe(Effect.provide(chanceLayer))
         )
         if (submitExit._tag === "Failure") {
-          console.log(`Submission failed: ${String(submitExit.cause)}`)
+          console.log(`Submission failed: ${formatFailure(submitExit.cause, viewer)}`)
         } else {
           await refresh()
         }
@@ -296,10 +475,17 @@ export const runInteractiveCli = async <S>(
       }
 
       if (cmd === "select") {
-        const v = await Effect.runPromise(inspector.view())
-        const win = v.pendingWindows[0]
-        if (!win || !v.activePlayer) {
-          console.log("No pending decision window.")
+        const viewer = await resolveCurrentViewer()
+        const obs = await Effect.runPromise(inspector.observe(viewer))
+        const win = obs.pendingWindows[0]
+        const playerId =
+          viewer._tag === "Player"
+            ? viewer.playerId
+            : viewer._tag === "Privileged"
+              ? win?.participants[0] ?? null
+              : null
+        if (!win || !playerId) {
+          console.log("No pending decision window available for current viewer.")
           continue
         }
         const actionId = argText || win.allowedActions[0]!
@@ -308,10 +494,10 @@ export const runInteractiveCli = async <S>(
 
         while (true) {
           const stepExit = await Effect.runPromiseExit(
-            inspector.queryChoices(win.windowId, v.activePlayer, actionId, partial)
+            inspector.queryChoices(win.windowId, playerId, actionId, partial)
           )
           if (stepExit._tag === "Failure") {
-            console.log(`Selection error: ${String(stepExit.cause)}`)
+            console.log(`Selection error: ${formatFailure(stepExit.cause, viewer)}`)
             cancelled = true
             break
           }
@@ -346,14 +532,14 @@ export const runInteractiveCli = async <S>(
             inspector
               .submit({
                 windowId: win.windowId,
-                playerId: v.activePlayer,
+                playerId,
                 actionId,
                 payload: partial
               })
               .pipe(Effect.provide(chanceLayer))
           )
           if (submitExit._tag === "Failure") {
-            console.log(`Submission failed: ${String(submitExit.cause)}`)
+            console.log(`Submission failed: ${formatFailure(submitExit.cause, viewer)}`)
           } else {
             await refresh()
           }
@@ -363,6 +549,7 @@ export const runInteractiveCli = async <S>(
 
       const num = Number(cmd)
       if (Number.isInteger(num) && num >= 1 && num <= lastFlat.length) {
+        const viewer = await resolveCurrentViewer()
         const picked = lastFlat[num - 1]!
         const submitExit = await Effect.runPromiseExit(
           inspector
@@ -375,7 +562,7 @@ export const runInteractiveCli = async <S>(
             .pipe(Effect.provide(chanceLayer))
         )
         if (submitExit._tag === "Failure") {
-          console.log(`Action rejected: ${String(submitExit.cause)}`)
+          console.log(`Action rejected: ${formatFailure(submitExit.cause, viewer)}`)
         } else {
           await refresh()
         }

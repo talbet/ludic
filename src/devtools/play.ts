@@ -4,6 +4,12 @@ import {
   cantStopThresholdPolicy,
   evaluateCantStopUtility
 } from "../examples/cant-stop.js"
+import {
+  evaluateLoveLetterUtility,
+  loveLetterBeliefSampler,
+  LoveLetterGame,
+  loveLetterHeuristicPolicy
+} from "../examples/love-letter.js"
 import { TicTacToeGame } from "../examples/tic-tac-toe.js"
 import { runInteractiveCli } from "./cli.js"
 
@@ -19,7 +25,14 @@ if (gameName === "tic-tac-toe" || gameName === "ttt") {
     policy: cantStopThresholdPolicy(4),
     evaluate: evaluateCantStopUtility
   })
+} else if (gameName === "love-letter" || gameName === "ll") {
+  await runInteractiveCli(LoveLetterGame, {
+    seed,
+    belief: loveLetterBeliefSampler,
+    observingPolicy: loveLetterHeuristicPolicy,
+    evaluate: evaluateLoveLetterUtility
+  })
 } else {
-  console.error(`Unknown game "${gameName}". Available: tic-tac-toe, cant-stop`)
+  console.error(`Unknown game "${gameName}". Available: tic-tac-toe, cant-stop, love-letter`)
   exit(1)
 }
