@@ -1,4 +1,4 @@
-# Ludic Developer Guide (Stages 1–3)
+# Ludic Developer Guide (Stages 1–4)
 
 Ludic is an Effect-native (`effect` v4), headless, deterministic TypeScript framework for decision-driven games.
 
@@ -16,6 +16,7 @@ Every game is composed from five explicit, serializable primitives:
    - `ChanceService.live` — Live randomness that still emits `ChanceRecord`s for exact replay.
 5. **Simulation & Inspection (`runRollouts`, `evaluateChanceBranches`, `compareActions`, `createInspectorSession`)** — Isolated rollout cloning from any snapshot, exact finite probability-branch evaluation, paired-sample candidate action comparison with 95% confidence intervals, and a zero-UI universal inspector protocol + interactive CLI.
 6. **Information Boundaries & Belief Sampling (`ludic/information`)** — Explicit `Viewer` (`Player`, `Public`, `Privileged`), `EventVisibility` log redaction, `sanitizeErrorForViewer`, observation-only `ObservingAgentPolicy`, and information-safe `BeliefSampler` rollouts (`runBeliefRollouts`, `compareActionsFromObservation`) that never read live hidden state.
+7. **Collective & Simultaneous Decisions (`ludic/decisions`, `Flow.simultaneous`, `Flow.race`)** — Multi-participant private barriers, `locked`/`editable`/`withdrawable` revision policies, quorum & deadline completion (`triggerDeadline`), composable `Auction` (first/second-price, English, Dutch) & `Conflict` helpers, and full replay of revisions, withdrawals, and deadlines.
 
 ## Defining a Game
 
@@ -77,6 +78,12 @@ bun run play:cant-stop
 
 # Play Love Letter (with player/public/privileged view switching & belief-sampled EV)
 bun run play:love-letter
+
+# Play Modern Art multi-format auctions (sealed, English, Dutch race + deadlines)
+bun run play:modern-art
+
+# Play Wonder Draft (7 Wonders-style simultaneous private card drafting)
+bun run play:wonder-draft
 ```
 
 ## Reference Games
@@ -84,3 +91,4 @@ bun run play:love-letter
 - **Stage 1 — Tic-tac-toe** (`ludic/examples/tic-tac-toe`): Minimal complete decision loop, progressive dependent `(row -> col)` selections, win/draw transitions, snapshot recovery, and deterministic replay.
 - **Stage 2 — Can't Stop** (`ludic/examples/cant-stop`): Push-your-luck repeated decisions, explicit `4d6` `Chance` instruction (`1,296` exact outcomes), official dice-pairing and 3-runner cap rules, exact next-roll bust probability via `evaluateChanceBranches`, and paired Monte Carlo rollouts comparing `rollAgain` vs `stop`.
 - **Stage 3 — Love Letter** (`ludic/examples/love-letter`): Hidden deck & private hands, asymmetric Priest/Baron/King observations, redacted event logs, error sanitization, Countess & Handmaid rules, and zero-leakage belief-sampled rollouts via `loveLetterBeliefSampler`.
+- **Stage 4 — Modern Art & Wonder Draft** (`ludic/examples/modern-art`, `ludic/examples/wonder-draft`): Private simultaneous sealed bids (first/second-price), English ascending auctions, Dutch descending `race` auctions, editable/withdrawable submissions, authoritative deadlines, and simultaneous pass-and-draft card selection with hand rotation.

@@ -93,9 +93,27 @@ This plan translates [game-engine-manifesto-implementation.md](../game-engine-ma
 - Information-safe belief rollouts produce bit-for-bit identical output across two worlds differing only in hidden state unavailable to the viewer, reject missing belief models (`MissingBeliefModelError`), and reject inconsistent determinizations (`InconsistentBeliefError`).
 - Full Love Letter games replay identically via `replayGame` across Bun and Node.js.
 
-## Stage 4 — Collective & Simultaneous Decisions
-**Reference games:** Modern Art (auctions), 7 Wonders-style drafting
-- Multi-participant decision windows, private simultaneous submission barriers, revision/withdrawal policies, authoritative deadlines (real-world clock recorded as input), conflict & tie resolution, and composable auction helpers (English, sealed first/second-price, Dutch).
+## Stage 4 — Collective & Simultaneous Decisions (Implemented in this milestone)
+**Reference games:** Modern Art (`ludic/examples/modern-art`), Wonder Draft (`ludic/examples/wonder-draft`)
+
+### Deliverables
+1. **Collective & Simultaneous Decision Windows (`src/core/`, `src/flow/`)**:
+   - Extended `DecisionWindow` & `DecisionSpec` with `mode` (`single | simultaneous | race`), `visibility` (`public | private`), `revisionPolicy` (`locked | editable | withdrawable`), `completion` (`All | Quorum | FirstValid | DeadlineOnly`), `deadlineAtMs`, `timeoutPolicy` (`Pass | DefaultAction`), and `resolveJoint`.
+   - Added `Flow.simultaneous(id, specId)` and `Flow.race(id, specId)` with `defineGame` cross-validation of mode & timeout action references.
+   - Added `withdrawSubmission` and `triggerDeadline` in the pure kernel and atomic, idempotent `session.withdraw` / `session.triggerDeadline` with full `ReplayLog` (`Deadline`, `Withdraw`) deterministic replay.
+   - Redacted private simultaneous `window.submissions` and `nextSubmissionOrder` in `observeSnapshot` and omitted other players' private `DecisionSubmitted` / `SubmissionWithdrawn` events.
+2. **Composable Auction & Conflict Helpers (`src/decisions/`)**:
+   - `TieBreak` (`firstSubmitted`, `seatOrder`, `noWinnerOnTie`, `custom`), `Auction.resolveHighestBid` (first-price & second-price/Vickrey with reserve & floor), `Auction.bidsFromSubmissions`, and `Conflict.resolveExclusiveClaims`.
+3. **Reference Games & Inspector/CLI (`src/examples/modern-art.ts`, `src/examples/wonder-draft.ts`, `src/devtools/`)**:
+   - Modern Art–style multi-format auction gallery composing sealed first-price, sealed second-price, English ascending, and Dutch descending `race` auctions in one game (`bun run play:modern-art`).
+   - 7 Wonders–style 3-player simultaneous private drafting with editable/withdrawable picks, deadlines, hand rotation, and Civic/Science/Military/Gold scoring (`bun run play:wonder-draft`).
+   - Inspector & CLI `withdraw` and `deadline [ms]` commands plus simultaneous `view auto` participant stepping.
+
+### Verification Criteria
+- Sealed bids remain strictly invisible to other players and public viewers (in both observations and event logs) until joint resolution.
+- Editable revisions overwrite prior submissions before close; withdrawable submissions retract cleanly; locked submissions reject re-submission (`SubmissionLockedError`).
+- Authoritative `triggerDeadline` rejects premature calls (`DeadlineNotReachedError`), fills missing choices per `timeoutPolicy`, prevents double resolution against concurrent late `submit` calls, and replays identically.
+- First-price, second-price, English ascending, Dutch descending race, tie-breaking, and simultaneous 5-round Wonder Draft games complete cleanly with exact replay and mid-window snapshot round-trip equivalence across Bun and Node.js.
 
 ## Stage 5 — Automated Resolution, Triggers & Nested Simulation
 **Reference games:** RoboRally, Super Auto Pets-style battle

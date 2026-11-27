@@ -21,6 +21,10 @@
       "types": "./dist/actions/index.d.ts",
       "import": "./dist/actions/index.js"
     },
+    "./decisions": {
+      "types": "./dist/decisions/index.d.ts",
+      "import": "./dist/decisions/index.js"
+    },
     "./probability": {
       "types": "./dist/probability/index.d.ts",
       "import": "./dist/probability/index.js"
@@ -52,6 +56,14 @@
     "./examples/love-letter": {
       "types": "./dist/examples/love-letter.d.ts",
       "import": "./dist/examples/love-letter.js"
+    },
+    "./examples/modern-art": {
+      "types": "./dist/examples/modern-art.d.ts",
+      "import": "./dist/examples/modern-art.js"
+    },
+    "./examples/wonder-draft": {
+      "types": "./dist/examples/wonder-draft.d.ts",
+      "import": "./dist/examples/wonder-draft.js"
     }
   },
   "scripts": {
@@ -62,7 +74,9 @@
     "test": "bun run typecheck && bun run build && bun run test:bun && bun run test:node",
     "play:ttt": "bun run src/devtools/play.ts tic-tac-toe",
     "play:cant-stop": "bun run src/devtools/play.ts cant-stop",
-    "play:love-letter": "bun run src/devtools/play.ts love-letter"
+    "play:love-letter": "bun run src/devtools/play.ts love-letter",
+    "play:modern-art": "bun run src/devtools/play.ts modern-art",
+    "play:wonder-draft": "bun run src/devtools/play.ts wonder-draft"
   },
   "dependencies": {
     "effect": "^4.1.6"
