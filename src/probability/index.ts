@@ -1,0 +1,595 @@
+import { Context, Effect, Layer, Ref, Schema } from "effect"
+import { ChanceError } from "../core/errors.js"
+import type { ChanceRecord, Json } from "../core/types.js"
+
+// ---------------------------------------------------------------------------
+// Deterministic 32-bit counter-based PRNG (SplitMix32)
+// Pure 32-bit arithmetic: identical across Bun, Node, browsers, and workers.
+// ---------------------------------------------------------------------------
+
+export const PrngStateSchema = Schema.Struct({
+  seed: Schema.Int,
+  step: Schema.Int
+})
+
+export type PrngState = typeof PrngStateSchema["Type"]
+
+export const createPrngState = (seed: number): PrngState => ({
+  seed: (seed | 0) >>> 0,
+  step: 0
+})
+
+const mix32 = (value: number): number => {
+  let z = value >>> 0
+  z = Math.imul(z ^ (z >>> 16), 0x85ebca6b) >>> 0
+  z = Math.imul(z ^ (z >>> 13), 0xc2b2ae35) >>> 0
+  return (z ^ (z >>> 16)) >>> 0
+}
+
+export const nextUint32 = (
+  state: PrngState
+): { readonly value: number; readonly nextState: PrngState } => {
+  const nextStep = state.step + 1
+  const counter = ((state.seed >>> 0) + Math.imul(nextStep >>> 0, 0x9e3779b9)) >>> 0
+  return {
+    value: mix32(counter),
+    nextState: { seed: state.seed, step: nextStep }
+  }
+}
+
+export const nextFloat = (
+  state: PrngState
+): { readonly value: number; readonly nextState: PrngState } => {
+  const { value, nextState } = nextUint32(state)
+  return {
+    value: value / 0x100000000,
+    nextState
+  }
+}
+
+export const nextIntInRange = (
+  state: PrngState,
+  min: number,
+  max: number
+): { readonly value: number; readonly nextState: PrngState } => {
+  const range = max - min + 1
+  if (range <= 1) {
+    return { value: min, nextState: state }
+  }
+  // Rejection sampling eliminates modulo bias for non-power-of-two ranges
+  const limit = Math.floor(0x100000000 / range) * range
+  let current = state
+  while (true) {
+    const drawn = nextUint32(current)
+    current = drawn.nextState
+    if (drawn.value < limit) {
+      return {
+        value: min + (drawn.value % range),
+        nextState: current
+      }
+    }
+  }
+}
+
+export const forkPrng = (state: PrngState, branchIndex: number): PrngState => {
+  const combined =
+    ((state.seed >>> 0) ^
+      Math.imul((state.step + 1) >>> 0, 0x9e3779b9) ^
+      Math.imul((branchIndex + 1) >>> 0, 0x7f4a7c15)) >>>
+    0
+  return {
+    seed: mix32(combined),
+    step: 0
+  }
+}
+
+const decodePrngState = Schema.decodeUnknownSync(PrngStateSchema)
+
+export const parsePrngState = (
+  raw: Json,
+  distributionId: string
+): Effect.Effect<PrngState, ChanceError> =>
+  Effect.try({
+    try: () => decodePrngState(raw),
+    catch: (error) =>
+      new ChanceError({
+        distributionId,
+        message: `Invalid PRNG randomState in snapshot: ${String(error)}`
+      })
+  })
+
+// ---------------------------------------------------------------------------
+// Inspectable Probability Distributions
+// ---------------------------------------------------------------------------
+
+export interface WeightedOutcome<A> {
+  readonly outcome: A
+  readonly probability: number
+}
+
+export interface DistributionManifest {
+  readonly id: string
+  readonly kind: string
+  readonly description: string
+  readonly exactSupportSize: number | null
+  readonly exactEnumerable: boolean
+  readonly parameters: Json
+}
+
+export interface Distribution<A = Json> {
+  readonly id: string
+  readonly kind: string
+  readonly description: string
+  readonly schema: Schema.Codec<A, Json, never, never>
+  readonly exactSupportSize: number | null
+  readonly parameters: Json
+  readonly sample: (prng: PrngState) => { readonly outcome: A; readonly nextPrng: PrngState }
+  readonly sampleLive?: () => A
+  readonly enumerate: (maxOutcomes?: number) => readonly WeightedOutcome<A>[] | null
+}
+
+export type AnyDistribution = Distribution<any>
+
+export const DEFAULT_MAX_ENUMERATE = 10_000
+
+export const describeDistribution = (dist: AnyDistribution): DistributionManifest => ({
+  id: dist.id,
+  kind: dist.kind,
+  description: dist.description,
+  exactSupportSize: dist.exactSupportSize,
+  exactEnumerable: dist.exactSupportSize !== null && dist.exactSupportSize <= DEFAULT_MAX_ENUMERATE,
+  parameters: dist.parameters
+})
+
+export const Distribution = {
+  uniformInt(
+    id: string,
+    min: number,
+    max: number,
+    description = `Uniform integer in [${min}, ${max}]`
+  ): Distribution<number> {
+    if (!Number.isInteger(min) || !Number.isInteger(max) || max < min) {
+      throw new Error(`Distribution.uniformInt("${id}") requires integer min <= max`)
+    }
+    const supportSize = max - min + 1
+    const schema = Schema.Int.check(Schema.isBetween({ minimum: min, maximum: max }))
+
+    return {
+      id,
+      kind: "uniformInt",
+      description,
+      schema: schema as unknown as Schema.Codec<number, Json, never, never>,
+      exactSupportSize: supportSize,
+      parameters: { min, max },
+      sample: (prng) => {
+        const { value, nextState } = nextIntInRange(prng, min, max)
+        return { outcome: value, nextPrng: nextState }
+      },
+      sampleLive: () => min + Math.floor(Math.random() * supportSize),
+      enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
+        if (supportSize > maxOutcomes) return null
+        const p = 1 / supportSize
+        const items: WeightedOutcome<number>[] = []
+        for (let v = min; v <= max; v++) {
+          items.push({ outcome: v, probability: p })
+        }
+        return items
+      }
+    }
+  },
+
+  dice(
+    id: string,
+    count: number,
+    sides: number,
+    description = `Roll ${count}d${sides}`
+  ): Distribution<readonly number[]> {
+    if (!Number.isInteger(count) || count <= 0) {
+      throw new Error(`Distribution.dice("${id}") requires positive integer count`)
+    }
+    if (!Number.isInteger(sides) || sides < 2) {
+      throw new Error(`Distribution.dice("${id}") requires integer sides >= 2`)
+    }
+    const rawSupport = Math.pow(sides, count)
+    const exactSupportSize = Number.isSafeInteger(rawSupport) ? rawSupport : null
+    const dieSchema = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: sides }))
+    const schema = Schema.Array(dieSchema).check(
+      Schema.isMinLength(count),
+      Schema.isMaxLength(count)
+    )
+
+    return {
+      id,
+      kind: "dice",
+      description,
+      schema: schema as unknown as Schema.Codec<readonly number[], Json, never, never>,
+      exactSupportSize,
+      parameters: { count, sides },
+      sample: (prng) => {
+        let current = prng
+        const rolls: number[] = []
+        for (let i = 0; i < count; i++) {
+          const drawn = nextIntInRange(current, 1, sides)
+          rolls.push(drawn.value)
+          current = drawn.nextState
+        }
+        return { outcome: rolls, nextPrng: current }
+      },
+      sampleLive: () => {
+        const rolls: number[] = []
+        for (let i = 0; i < count; i++) {
+          rolls.push(1 + Math.floor(Math.random() * sides))
+        }
+        return rolls
+      },
+      enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
+        if (exactSupportSize === null || exactSupportSize > maxOutcomes) return null
+        const p = 1 / exactSupportSize
+        const results: WeightedOutcome<readonly number[]>[] = []
+        const current: number[] = new Array(count).fill(1)
+
+        const walk = (idx: number): void => {
+          if (idx === count) {
+            results.push({ outcome: current.slice(), probability: p })
+            return
+          }
+          for (let face = 1; face <= sides; face++) {
+            current[idx] = face
+            walk(idx + 1)
+          }
+        }
+
+        walk(0)
+        return results
+      }
+    }
+  },
+
+  bernoulli(
+    id: string,
+    probability: number,
+    description = `Bernoulli(p=${probability})`
+  ): Distribution<boolean> {
+    if (!Number.isFinite(probability) || probability < 0 || probability > 1) {
+      throw new Error(`Distribution.bernoulli("${id}") requires probability in [0, 1]`)
+    }
+    return {
+      id,
+      kind: "bernoulli",
+      description,
+      schema: Schema.Boolean as unknown as Schema.Codec<boolean, Json, never, never>,
+      exactSupportSize: 2,
+      parameters: { probability },
+      sample: (prng) => {
+        const { value, nextState } = nextFloat(prng)
+        return { outcome: value < probability, nextPrng: nextState }
+      },
+      sampleLive: () => Math.random() < probability,
+      enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
+        if (maxOutcomes < 2) return null
+        return [
+          { outcome: true, probability },
+          { outcome: false, probability: 1 - probability }
+        ]
+      }
+    }
+  },
+
+  categorical<A extends Json>(
+    id: string,
+    entries: readonly { readonly value: A; readonly weight: number; readonly label?: string }[],
+    schema: Schema.Codec<A, Json, never, never>,
+    description = `Categorical(${entries.length} outcomes)`
+  ): Distribution<A> {
+    if (entries.length === 0) {
+      throw new Error(`Distribution.categorical("${id}") requires at least one entry`)
+    }
+    let totalWeight = 0
+    for (const entry of entries) {
+      if (!Number.isFinite(entry.weight) || entry.weight <= 0) {
+        throw new Error(`Distribution.categorical("${id}") requires positive finite weights`)
+      }
+      totalWeight += entry.weight
+    }
+
+    const pickByUnit = (u: number): A => {
+      const target = u * totalWeight
+      let cumulative = 0
+      for (const entry of entries) {
+        cumulative += entry.weight
+        if (target < cumulative) {
+          return entry.value
+        }
+      }
+      return entries[entries.length - 1]!.value
+    }
+
+    return {
+      id,
+      kind: "categorical",
+      description,
+      schema,
+      exactSupportSize: entries.length,
+      parameters: {
+        entries: entries.map((e) => ({
+          value: e.value,
+          weight: e.weight,
+          ...(e.label ? { label: e.label } : {})
+        }))
+      },
+      sample: (prng) => {
+        const { value, nextState } = nextFloat(prng)
+        return { outcome: pickByUnit(value), nextPrng: nextState }
+      },
+      sampleLive: () => pickByUnit(Math.random()),
+      enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
+        if (entries.length > maxOutcomes) return null
+        return entries.map((e) => ({
+          outcome: e.value,
+          probability: e.weight / totalWeight
+        }))
+      }
+    }
+  },
+
+  product<A extends Json, B extends Json>(
+    id: string,
+    left: Distribution<A>,
+    right: Distribution<B>,
+    description = `Product(${left.id}, ${right.id})`
+  ): Distribution<readonly [A, B]> {
+    const exactSupportSize =
+      left.exactSupportSize !== null &&
+      right.exactSupportSize !== null &&
+      Number.isSafeInteger(left.exactSupportSize * right.exactSupportSize)
+        ? left.exactSupportSize * right.exactSupportSize
+        : null
+
+    const schema = Schema.Tuple([left.schema, right.schema])
+
+    return {
+      id,
+      kind: "product",
+      description,
+      schema: schema as unknown as Schema.Codec<readonly [A, B], Json, never, never>,
+      exactSupportSize,
+      parameters: { left: left.id, right: right.id },
+      sample: (prng) => {
+        const l = left.sample(prng)
+        const r = right.sample(l.nextPrng)
+        return { outcome: [l.outcome, r.outcome] as const, nextPrng: r.nextPrng }
+      },
+      sampleLive: () => {
+        const lo = left.sampleLive ? left.sampleLive() : left.sample(createPrngState(Math.floor(Math.random() * 0xffffffff))).outcome
+        const ro = right.sampleLive ? right.sampleLive() : right.sample(createPrngState(Math.floor(Math.random() * 0xffffffff))).outcome
+        return [lo, ro] as const
+      },
+      enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
+        if (exactSupportSize === null || exactSupportSize > maxOutcomes) return null
+        const leftItems = left.enumerate(maxOutcomes)
+        const rightItems = right.enumerate(maxOutcomes)
+        if (!leftItems || !rightItems) return null
+        const combined: WeightedOutcome<readonly [A, B]>[] = []
+        for (const l of leftItems) {
+          for (const r of rightItems) {
+            combined.push({
+              outcome: [l.outcome, r.outcome] as const,
+              probability: l.probability * r.probability
+            })
+          }
+        }
+        return combined
+      }
+    }
+  }
+} as const
+
+// ---------------------------------------------------------------------------
+// ChanceService (Effect v4 Context.Service + replaceable Layers)
+// ---------------------------------------------------------------------------
+
+export interface ChanceSampleResult<A> {
+  readonly outcome: A
+  readonly nextRandomState: Json
+  readonly record: ChanceRecord
+}
+
+export class ChanceService extends Context.Service<
+  ChanceService,
+  {
+    readonly sample: <A>(
+      distribution: Distribution<A>,
+      randomState: Json,
+      instructionId: string
+    ) => Effect.Effect<ChanceSampleResult<A>, ChanceError>
+  }
+>()("ludic/probability/ChanceService") {
+  /**
+   * Deterministic PRNG driven purely by `snapshot.randomState`.
+   * Resuming from a serialized snapshot produces the exact same subsequent outcomes.
+   */
+  static readonly seeded = Layer.succeed(
+    ChanceService,
+    ChanceService.of({
+      sample: <A>(
+        distribution: Distribution<A>,
+        randomState: Json,
+        instructionId: string
+      ) =>
+        Effect.gen(function* () {
+          const prng = yield* parsePrngState(randomState, distribution.id)
+          const { outcome, nextPrng } = distribution.sample(prng)
+          const encodedOutcome = yield* Effect.try({
+            try: () => Schema.encodeSync(distribution.schema)(outcome),
+            catch: (error) =>
+              new ChanceError({
+                distributionId: distribution.id,
+                message: `Failed to encode sampled outcome: ${String(error)}`
+              })
+          })
+          const nextRandomState = nextPrng as unknown as Json
+          return {
+            outcome,
+            nextRandomState,
+            record: {
+              instructionId,
+              distributionId: distribution.id,
+              outcome: encodedOutcome,
+              nextRandomState
+            }
+          }
+        })
+    })
+  )
+
+  /**
+   * Live randomness via `Math.random()` while still recording exact outcomes
+   * so any live game can be replayed deterministically via `ChanceService.replay`.
+   */
+  static readonly live = Layer.succeed(
+    ChanceService,
+    ChanceService.of({
+      sample: <A>(
+        distribution: Distribution<A>,
+        randomState: Json,
+        instructionId: string
+      ) =>
+        Effect.gen(function* () {
+          const outcome = distribution.sampleLive
+            ? distribution.sampleLive()
+            : distribution.sample(
+                createPrngState(Math.floor(Math.random() * 0x100000000))
+              ).outcome
+          const encodedOutcome = yield* Effect.try({
+            try: () => Schema.encodeSync(distribution.schema)(outcome),
+            catch: (error) =>
+              new ChanceError({
+                distributionId: distribution.id,
+                message: `Failed to encode live outcome: ${String(error)}`
+              })
+          })
+          return {
+            outcome,
+            nextRandomState: randomState,
+            record: {
+              instructionId,
+              distributionId: distribution.id,
+              outcome: encodedOutcome,
+              nextRandomState: randomState
+            }
+          }
+        })
+    })
+  )
+
+  /**
+   * Fixed sequence of outcomes for deterministic unit and conformance tests.
+   * Each outcome is validated against the distribution's Effect Schema.
+   * The cursor is stored in `snapshot.randomState` so failed transitions and
+   * snapshot restores roll back cleanly.
+   */
+  static readonly fixed = (outcomes: readonly Json[]) =>
+    Layer.succeed(
+      ChanceService,
+      ChanceService.of({
+        sample: <A>(
+          distribution: Distribution<A>,
+          randomState: Json,
+          instructionId: string
+        ) =>
+          Effect.gen(function* () {
+            const index =
+              randomState !== null &&
+              typeof randomState === "object" &&
+              !Array.isArray(randomState) &&
+              typeof (randomState as Record<string, unknown>).fixedCursor === "number" &&
+              Number.isInteger((randomState as Record<string, unknown>).fixedCursor) &&
+              ((randomState as Record<string, unknown>).fixedCursor as number) >= 0
+                ? ((randomState as Record<string, unknown>).fixedCursor as number)
+                : 0
+            if (index >= outcomes.length) {
+              return yield* new ChanceError({
+                distributionId: distribution.id,
+                message: `Fixed chance outcomes exhausted at index ${index} (instruction "${instructionId}")`
+              })
+            }
+            const raw = outcomes[index]!
+            const decoded = yield* Effect.try({
+              try: () => Schema.decodeUnknownSync(distribution.schema)(raw),
+              catch: (error) =>
+                new ChanceError({
+                  distributionId: distribution.id,
+                  message: `Fixed chance outcome at index ${index} failed schema validation: ${String(error)}`
+                })
+            })
+            const encodedOutcome = yield* Effect.try({
+              try: () => Schema.encodeSync(distribution.schema)(decoded),
+              catch: (error) =>
+                new ChanceError({
+                  distributionId: distribution.id,
+                  message: `Failed to encode fixed outcome: ${String(error)}`
+                })
+            })
+            const nextRandomState: Json = { fixedCursor: index + 1 }
+            return {
+              outcome: decoded,
+              nextRandomState,
+              record: {
+                instructionId,
+                distributionId: distribution.id,
+                outcome: encodedOutcome,
+                nextRandomState
+              }
+            }
+          })
+      })
+    )
+
+  /**
+   * Strict replay provider that verifies instructionId, distributionId, and outcome schema
+   * against a recorded sequence of ChanceRecords, restoring each recorded post-draw randomState.
+   */
+  static readonly replay = (records: readonly ChanceRecord[]) =>
+    Layer.effect(
+      ChanceService,
+      Effect.gen(function* () {
+        const cursorRef = yield* Ref.make(0)
+        return ChanceService.of({
+          sample: <A>(
+            distribution: Distribution<A>,
+            _randomState: Json,
+            instructionId: string
+          ) =>
+            Effect.gen(function* () {
+              const index = yield* Ref.getAndUpdate(cursorRef, (n) => n + 1)
+              const rec = records[index]
+              if (!rec) {
+                return yield* new ChanceError({
+                  distributionId: distribution.id,
+                  message: `Replay chance log exhausted at index ${index} (expected instruction "${instructionId}")`
+                })
+              }
+              if (rec.instructionId !== instructionId || rec.distributionId !== distribution.id) {
+                return yield* new ChanceError({
+                  distributionId: distribution.id,
+                  message: `Replay chance mismatch at index ${index}: expected (${instructionId}, ${distribution.id}) but log had (${rec.instructionId}, ${rec.distributionId})`
+                })
+              }
+              const decoded = yield* Effect.try({
+                try: () => Schema.decodeUnknownSync(distribution.schema)(rec.outcome),
+                catch: (error) =>
+                  new ChanceError({
+                    distributionId: distribution.id,
+                    message: `Replay chance outcome at index ${index} failed schema validation: ${String(error)}`
+                  })
+              })
+              return {
+                outcome: decoded,
+                nextRandomState: rec.nextRandomState,
+                record: rec
+              }
+            })
+        })
+      })
+    )
+}

@@ -1,0 +1,120 @@
+import { Schema } from "effect"
+
+export class InvalidFlowProgramError extends Schema.TaggedError<InvalidFlowProgramError>()(
+  "InvalidFlowProgramError",
+  {
+    message: Schema.String
+  }
+) {}
+
+export class SnapshotVersionMismatchError extends Schema.TaggedError<SnapshotVersionMismatchError>()(
+  "SnapshotVersionMismatchError",
+  {
+    gameId: Schema.String,
+    expectedVersion: Schema.String,
+    actualVersion: Schema.String
+  }
+) {}
+
+export class SnapshotDecodeError extends Schema.TaggedError<SnapshotDecodeError>()(
+  "SnapshotDecodeError",
+  {
+    message: Schema.String
+  }
+) {}
+
+export class ExecutionBudgetExceededError extends Schema.TaggedError<ExecutionBudgetExceededError>()(
+  "ExecutionBudgetExceededError",
+  {
+    limit: Schema.Int,
+    instructionId: Schema.String
+  }
+) {}
+
+export class GameAlreadyFinishedError extends Schema.TaggedError<GameAlreadyFinishedError>()(
+  "GameAlreadyFinishedError",
+  {
+    gameId: Schema.String
+  }
+) {}
+
+export class WindowNotFoundError extends Schema.TaggedError<WindowNotFoundError>()(
+  "WindowNotFoundError",
+  {
+    windowId: Schema.String,
+    openWindowIds: Schema.Array(Schema.String)
+  }
+) {}
+
+export class UnauthorizedParticipantError extends Schema.TaggedError<UnauthorizedParticipantError>()(
+  "UnauthorizedParticipantError",
+  {
+    playerId: Schema.String,
+    windowId: Schema.String,
+    allowedParticipants: Schema.Array(Schema.String)
+  }
+) {}
+
+export class ActionNotAllowedError extends Schema.TaggedError<ActionNotAllowedError>()(
+  "ActionNotAllowedError",
+  {
+    actionId: Schema.String,
+    windowId: Schema.String,
+    allowedActions: Schema.Array(Schema.String)
+  }
+) {}
+
+export class ActionNotFoundError extends Schema.TaggedError<ActionNotFoundError>()(
+  "ActionNotFoundError",
+  {
+    actionId: Schema.String
+  }
+) {}
+
+export class ActionSchemaError extends Schema.TaggedError<ActionSchemaError>()(
+  "ActionSchemaError",
+  {
+    actionId: Schema.String,
+    message: Schema.String
+  }
+) {}
+
+export class IllegalActionError extends Schema.TaggedError<IllegalActionError>()(
+  "IllegalActionError",
+  {
+    actionId: Schema.String,
+    playerId: Schema.String,
+    reason: Schema.String
+  }
+) {}
+
+export class ChanceError extends Schema.TaggedError<ChanceError>()(
+  "ChanceError",
+  {
+    distributionId: Schema.String,
+    message: Schema.String
+  }
+) {}
+
+export class ReplayMismatchError extends Schema.TaggedError<ReplayMismatchError>()(
+  "ReplayMismatchError",
+  {
+    step: Schema.Int,
+    message: Schema.String
+  }
+) {}
+
+export type GameError =
+  | InvalidFlowProgramError
+  | SnapshotVersionMismatchError
+  | SnapshotDecodeError
+  | ExecutionBudgetExceededError
+  | GameAlreadyFinishedError
+  | WindowNotFoundError
+  | UnauthorizedParticipantError
+  | ActionNotAllowedError
+  | ActionNotFoundError
+  | ActionSchemaError
+  | IllegalActionError
+  | ChanceError
+  | ReplayMismatchError
