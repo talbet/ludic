@@ -1,25 +1,35 @@
 import { Effect, PubSub, Ref, Semaphore, Stream } from "effect"
 import type { ChanceService } from "../probability/index.js"
 import type { GameDefinition } from "./definition.js"
-import type { GameError, SnapshotDecodeError, SnapshotVersionMismatchError } from "./errors.js"
+import {
+  ActionSchemaError,
+  type GameError,
+  type SnapshotDecodeError,
+  type SnapshotVersionMismatchError
+} from "./errors.js"
 import {
   advance,
+  cloneStrictJson,
   createInitialSnapshot,
   deserializeSnapshot,
   encodeSnapshot,
   serializeSnapshot,
   submitCommand,
+  triggerDeadline,
+  withdrawSubmission,
   type AdvanceOptions,
   type InitOptions
 } from "./kernel.js"
 import type {
   Command,
+  DeadlineInput,
   GameEvent,
   Json,
   ReplayEntry,
   ReplayLog,
   Snapshot,
-  TransitionResult
+  TransitionResult,
+  WithdrawInput
 } from "./types.js"
 
 export interface CommandAcknowledgement<S> {
@@ -46,6 +56,13 @@ export interface GameSession<S, Obs = S> {
     command: Command,
     options?: AdvanceOptions
   ) => Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService>
+  readonly triggerDeadline: (
+    input: DeadlineInput,
+    options?: AdvanceOptions
+  ) => Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService>
+  readonly withdraw: (
+    input: WithdrawInput
+  ) => Effect.Effect<CommandAcknowledgement<S>, GameError>
   readonly exportSnapshot: () => Effect.Effect<string, SnapshotDecodeError>
   readonly restoreSnapshot: (
     serialized: string | Json
@@ -98,19 +115,37 @@ export const createSession = <S, Obs = S>(
       )
 
     const submit = (
-      command: Command,
+      rawCommand: Command,
       advanceOptions?: AdvanceOptions
     ): Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService> =>
       mutex.withPermits(1)(
         Effect.gen(function* () {
           const current = yield* Ref.get(stateRef)
+          const ackKey = `Command:${rawCommand.id}`
 
-          if (Object.hasOwn(current.acknowledgements, command.id)) {
+          if (Object.hasOwn(current.acknowledgements, ackKey)) {
             return {
-              commandId: command.id,
+              commandId: rawCommand.id,
               deduplicated: true,
-              result: current.acknowledgements[command.id]!
+              result: current.acknowledgements[ackKey]!
             }
+          }
+
+          const clonedPayload = yield* Effect.try({
+            try: () => cloneStrictJson(rawCommand.payload),
+            catch: (error) =>
+              new ActionSchemaError({
+                actionId: rawCommand.actionId,
+                message: `Payload must be valid JSON: ${String(error)}`
+              })
+          })
+
+          const command: Command = {
+            id: rawCommand.id,
+            windowId: rawCommand.windowId,
+            playerId: rawCommand.playerId,
+            actionId: rawCommand.actionId,
+            payload: clonedPayload
           }
 
           const transition = yield* submitCommand(
@@ -136,7 +171,7 @@ export const createSession = <S, Obs = S>(
             replayEntries: [...current.replayEntries, ...newEntries],
             acknowledgements: {
               ...current.acknowledgements,
-              [command.id]: transition
+              [ackKey]: transition
             }
           })
 
@@ -146,6 +181,120 @@ export const createSession = <S, Obs = S>(
 
           return {
             commandId: command.id,
+            deduplicated: false,
+            result: transition
+          }
+        })
+      )
+
+    const triggerDeadlineFn = (
+      rawInput: DeadlineInput,
+      advanceOptions?: AdvanceOptions
+    ): Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService> =>
+      mutex.withPermits(1)(
+        Effect.gen(function* () {
+          const current = yield* Ref.get(stateRef)
+          const ackKey = `Deadline:${rawInput.id}`
+
+          if (Object.hasOwn(current.acknowledgements, ackKey)) {
+            return {
+              commandId: rawInput.id,
+              deduplicated: true,
+              result: current.acknowledgements[ackKey]!
+            }
+          }
+
+          const input: DeadlineInput = {
+            id: rawInput.id,
+            windowId: rawInput.windowId,
+            observedAtMs: rawInput.observedAtMs
+          }
+
+          const transition = yield* triggerDeadline(
+            game,
+            current.snapshot,
+            input,
+            advanceOptions
+          )
+
+          const newEntries: ReplayEntry[] = [
+            { _tag: "Deadline", deadline: input },
+            ...transition.chanceRecords.map((record) => ({
+              _tag: "Chance" as const,
+              record
+            }))
+          ]
+
+          yield* Ref.set(stateRef, {
+            ...current,
+            snapshot: transition.snapshot,
+            events: [...current.events, ...transition.events],
+            replayEntries: [...current.replayEntries, ...newEntries],
+            acknowledgements: {
+              ...current.acknowledgements,
+              [ackKey]: transition
+            }
+          })
+
+          for (const ev of transition.events) {
+            yield* PubSub.publish(pubsub, ev)
+          }
+
+          return {
+            commandId: input.id,
+            deduplicated: false,
+            result: transition
+          }
+        })
+      )
+
+    const withdrawFn = (
+      rawInput: WithdrawInput
+    ): Effect.Effect<CommandAcknowledgement<S>, GameError> =>
+      mutex.withPermits(1)(
+        Effect.gen(function* () {
+          const current = yield* Ref.get(stateRef)
+          const ackKey = `Withdraw:${rawInput.id}`
+
+          if (Object.hasOwn(current.acknowledgements, ackKey)) {
+            return {
+              commandId: rawInput.id,
+              deduplicated: true,
+              result: current.acknowledgements[ackKey]!
+            }
+          }
+
+          const input: WithdrawInput = {
+            id: rawInput.id,
+            windowId: rawInput.windowId,
+            playerId: rawInput.playerId
+          }
+
+          const transition = yield* withdrawSubmission(
+            game,
+            current.snapshot,
+            input
+          )
+
+          const newEntries: ReplayEntry[] = [{ _tag: "Withdraw", withdraw: input }]
+
+          yield* Ref.set(stateRef, {
+            ...current,
+            snapshot: transition.snapshot,
+            events: [...current.events, ...transition.events],
+            replayEntries: [...current.replayEntries, ...newEntries],
+            acknowledgements: {
+              ...current.acknowledgements,
+              [ackKey]: transition
+            }
+          })
+
+          for (const ev of transition.events) {
+            yield* PubSub.publish(pubsub, ev)
+          }
+
+          return {
+            commandId: input.id,
             deduplicated: false,
             result: transition
           }
@@ -183,6 +332,8 @@ export const createSession = <S, Obs = S>(
       getEvents,
       getReplayLog,
       submit,
+      triggerDeadline: triggerDeadlineFn,
+      withdraw: withdrawFn,
       exportSnapshot,
       restoreSnapshot,
       eventStream

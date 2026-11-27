@@ -22,8 +22,11 @@ import type {
   EventVisibility,
   GameEvent,
   Json,
+  RevisionPolicy,
   RuleSource,
-  Viewer
+  Viewer,
+  WindowMode,
+  WindowVisibility
 } from "./types.js"
 
 export interface PredicateSpec<S> {
@@ -43,12 +46,73 @@ export interface TransitionSpec<S> {
   ) => { readonly world: S; readonly events?: readonly DomainEventInput[] }
 }
 
+export type CompletionPolicy =
+  | { readonly _tag: "All" }
+  | { readonly _tag: "Quorum"; readonly count: number }
+  | { readonly _tag: "FirstValid" }
+  | { readonly _tag: "DeadlineOnly" }
+
+export const CompletionPolicy = {
+  all: { _tag: "All" } as const,
+  quorum: (count: number): CompletionPolicy => ({ _tag: "Quorum", count }),
+  firstValid: { _tag: "FirstValid" } as const,
+  deadlineOnly: { _tag: "DeadlineOnly" } as const
+} as const
+
+export type TimeoutPolicy<S> =
+  | { readonly _tag: "Pass" }
+  | {
+      readonly _tag: "DefaultAction"
+      readonly actionId: string
+      readonly payload: (world: S, playerId: string) => Json
+    }
+
+export const TimeoutPolicy = {
+  pass: { _tag: "Pass" } as const,
+  defaultAction: <S>(
+    actionId: string,
+    payload: (world: S, playerId: string) => Json
+  ): TimeoutPolicy<S> => ({
+    _tag: "DefaultAction",
+    actionId,
+    payload
+  })
+} as const
+
+export interface ResolvedSubmission {
+  readonly commandId: string
+  readonly playerId: string
+  readonly actionId: string
+  readonly payload: Json
+  readonly decodedPayload: unknown
+  readonly order: number
+  readonly timedOut: boolean
+}
+
+export interface JointResolutionContext {
+  readonly windowId: string
+  readonly participants: readonly string[]
+  readonly timedOutPlayers: readonly string[]
+  readonly resolvedBy: "completion" | "deadline"
+}
+
 export interface DecisionSpec<S> {
   readonly id: string
   readonly description: string
   readonly source?: RuleSource
   readonly participants: (world: S) => readonly string[]
   readonly actions: readonly string[]
+  readonly mode?: WindowMode
+  readonly visibility?: WindowVisibility
+  readonly revisionPolicy?: RevisionPolicy
+  readonly completion?: CompletionPolicy
+  readonly deadlineAtMs?: (world: S) => number | null
+  readonly timeoutPolicy?: TimeoutPolicy<S>
+  readonly resolveJoint?: (
+    world: S,
+    submissions: readonly ResolvedSubmission[],
+    context: JointResolutionContext
+  ) => { readonly world: S; readonly events?: readonly DomainEventInput[] }
 }
 
 export interface ChanceHandlerSpec<S, A = any> {
@@ -167,7 +231,7 @@ export const defineGame = <S, Obs = S>(
     const distributions = yield* indexById("distribution", input.distributions)
     const chanceHandlers = yield* indexById("chanceHandler", input.chanceHandlers)
 
-    // Cross-validate every decision's action references
+    // Cross-validate every decision's action references and collective policies
     for (const dec of Object.values(decisions)) {
       if (dec.actions.length === 0) {
         return yield* new InvalidFlowProgramError({
@@ -180,6 +244,44 @@ export const defineGame = <S, Obs = S>(
             message: `Decision "${dec.id}" references unknown action "${actionId}"`
           })
         }
+      }
+      const decMode = dec.mode ?? "single"
+      if (decMode === "simultaneous" && !dec.resolveJoint) {
+        return yield* new InvalidFlowProgramError({
+          message: `Simultaneous decision "${dec.id}" must define resolveJoint for explicit conflict resolution`
+        })
+      }
+      if (
+        decMode !== "simultaneous" &&
+        dec.completion !== undefined &&
+        dec.completion._tag !== "FirstValid"
+      ) {
+        return yield* new InvalidFlowProgramError({
+          message: `Decision "${dec.id}" with mode "${decMode}" only supports FirstValid completion, got "${dec.completion._tag}"`
+        })
+      }
+      if (dec.completion?._tag === "DeadlineOnly" && !dec.deadlineAtMs) {
+        return yield* new InvalidFlowProgramError({
+          message: `Decision "${dec.id}" with DeadlineOnly completion must configure deadlineAtMs`
+        })
+      }
+      if (
+        dec.completion &&
+        dec.completion._tag === "Quorum" &&
+        (!Number.isInteger(dec.completion.count) || dec.completion.count <= 0)
+      ) {
+        return yield* new InvalidFlowProgramError({
+          message: `Decision "${dec.id}" Quorum completion requires a positive integer count`
+        })
+      }
+      if (
+        dec.timeoutPolicy &&
+        dec.timeoutPolicy._tag === "DefaultAction" &&
+        !dec.actions.includes(dec.timeoutPolicy.actionId)
+      ) {
+        return yield* new InvalidFlowProgramError({
+          message: `Decision "${dec.id}" timeoutPolicy DefaultAction "${dec.timeoutPolicy.actionId}" is not in allowed actions`
+        })
       }
     }
 
@@ -194,13 +296,21 @@ export const defineGame = <S, Obs = S>(
             })
           }
           break
-        case "Decision":
+        case "Decision": {
           if (!Object.hasOwn(decisions, instr.specId)) {
             return yield* new InvalidFlowProgramError({
               message: `Instruction "${instr.id}" references unknown decision "${instr.specId}"`
             })
           }
+          const dec = decisions[instr.specId]!
+          const actualMode = dec.mode ?? "single"
+          if (instr.expectedMode && actualMode !== instr.expectedMode) {
+            return yield* new InvalidFlowProgramError({
+              message: `Instruction "${instr.id}" expects decision "${instr.specId}" to have mode "${instr.expectedMode}", got "${actualMode}"`
+            })
+          }
           break
+        }
         case "Transition":
           if (!Object.hasOwn(transitions, instr.transitionId)) {
             return yield* new InvalidFlowProgramError({
@@ -268,6 +378,9 @@ export interface GameManifest {
     readonly id: string
     readonly description: string
     readonly actions: readonly string[]
+    readonly mode: WindowMode
+    readonly visibility: WindowVisibility
+    readonly revisionPolicy: RevisionPolicy
     readonly source?: RuleSource
   }[]
   readonly predicates: readonly {
@@ -320,6 +433,9 @@ export const inspectGame = <S, Obs>(game: GameDefinition<S, Obs>): GameManifest 
       id: d.id,
       description: d.description,
       actions: d.actions,
+      mode: d.mode ?? "single",
+      visibility: d.visibility ?? "public",
+      revisionPolicy: d.revisionPolicy ?? "locked",
       ...(d.source ? { source: d.source } : {})
     })),
     predicates: Object.values(game.predicates).map((p) => ({

@@ -1,6 +1,6 @@
 import { Effect, Match, Schema } from "effect"
 import { InvalidFlowProgramError } from "../core/errors.js"
-import type { Json } from "../core/types.js"
+import { WindowModeSchema, type Json, type WindowMode } from "../core/types.js"
 
 export const InstructionSchema = Schema.Union([
   Schema.TaggedStruct("Sequence", {
@@ -26,7 +26,8 @@ export const InstructionSchema = Schema.Union([
   }),
   Schema.TaggedStruct("Decision", {
     id: Schema.String,
-    specId: Schema.String
+    specId: Schema.String,
+    expectedMode: Schema.optional(WindowModeSchema)
   }),
   Schema.TaggedStruct("Chance", {
     id: Schema.String,
@@ -74,7 +75,12 @@ export type FlowNode =
       readonly count: number
       readonly body: FlowNode
     }
-  | { readonly _tag: "Decision"; readonly id: string; readonly specId: string }
+  | {
+      readonly _tag: "Decision"
+      readonly id: string
+      readonly specId: string
+      readonly expectedMode?: WindowMode
+    }
   | {
       readonly _tag: "Chance"
       readonly id: string
@@ -130,6 +136,14 @@ export const Flow = {
 
   decision(id: string, specId: string): FlowNode {
     return { _tag: "Decision", id, specId }
+  },
+
+  simultaneous(id: string, specId: string): FlowNode {
+    return { _tag: "Decision", id, specId, expectedMode: "simultaneous" }
+  },
+
+  race(id: string, specId: string): FlowNode {
+    return { _tag: "Decision", id, specId, expectedMode: "race" }
   },
 
   chance(
@@ -240,7 +254,8 @@ export const compileFlow = (
             register({
               _tag: "Decision",
               id: n.id,
-              specId: n.specId
+              specId: n.specId,
+              ...(n.expectedMode ? { expectedMode: n.expectedMode } : {})
             }),
           Chance: (n) =>
             register({
@@ -318,7 +333,13 @@ export const formatFlowProgram = (program: FlowProgram): string => {
           render(i.body, indent + 1)
         },
         Decision: (i) => {
-          lines.push(`${pad}DECISION ${i.id} -> spec:${i.specId}`)
+          const keyword =
+            i.expectedMode === "simultaneous"
+              ? "SIMULTANEOUS"
+              : i.expectedMode === "race"
+                ? "RACE"
+                : "DECISION"
+          lines.push(`${pad}${keyword} ${i.id} -> spec:${i.specId}`)
         },
         Chance: (i) => {
           lines.push(`${pad}CHANCE ${i.id} -> dist:${i.distributionId} handler:${i.handlerId}`)

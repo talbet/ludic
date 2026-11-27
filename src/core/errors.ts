@@ -128,6 +128,40 @@ export class InconsistentBeliefError extends Schema.TaggedError<InconsistentBeli
   }
 ) {}
 
+export class SubmissionLockedError extends Schema.TaggedError<SubmissionLockedError>()(
+  "SubmissionLockedError",
+  {
+    windowId: Schema.String,
+    playerId: Schema.String,
+    revisionPolicy: Schema.String
+  }
+) {}
+
+export class WithdrawalNotAllowedError extends Schema.TaggedError<WithdrawalNotAllowedError>()(
+  "WithdrawalNotAllowedError",
+  {
+    windowId: Schema.String,
+    playerId: Schema.String,
+    reason: Schema.String
+  }
+) {}
+
+export class DeadlineNotConfiguredError extends Schema.TaggedError<DeadlineNotConfiguredError>()(
+  "DeadlineNotConfiguredError",
+  {
+    windowId: Schema.String
+  }
+) {}
+
+export class DeadlineNotReachedError extends Schema.TaggedError<DeadlineNotReachedError>()(
+  "DeadlineNotReachedError",
+  {
+    windowId: Schema.String,
+    deadlineAtMs: Schema.Int,
+    observedAtMs: Schema.Int
+  }
+) {}
+
 export type GameError =
   | InvalidFlowProgramError
   | SnapshotVersionMismatchError
@@ -145,3 +179,7 @@ export type GameError =
   | MissingBeliefModelError
   | BeliefSamplingError
   | InconsistentBeliefError
+  | SubmissionLockedError
+  | WithdrawalNotAllowedError
+  | DeadlineNotConfiguredError
+  | DeadlineNotReachedError

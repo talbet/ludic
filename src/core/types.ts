@@ -20,6 +20,31 @@ export const FrameSchema = Schema.Struct({
 
 export type Frame = typeof FrameSchema["Type"]
 
+export const WindowModeSchema = Schema.Literals(["single", "simultaneous", "race"])
+export type WindowMode = typeof WindowModeSchema["Type"]
+
+export const WindowVisibilitySchema = Schema.Literals(["public", "private"])
+export type WindowVisibility = typeof WindowVisibilitySchema["Type"]
+
+export const RevisionPolicySchema = Schema.Literals([
+  "locked",
+  "editable",
+  "withdrawable"
+])
+export type RevisionPolicy = typeof RevisionPolicySchema["Type"]
+
+export const WindowSubmissionSchema = Schema.Struct({
+  commandId: Schema.String,
+  playerId: Schema.String,
+  actionId: Schema.String,
+  payload: Schema.Json,
+  submittedAtRevision: Schema.Int,
+  publicSubmittedAtRevision: Schema.optionalKey(Schema.Int),
+  order: Schema.Int
+})
+
+export type WindowSubmission = typeof WindowSubmissionSchema["Type"]
+
 export const DecisionWindowSchema = Schema.Struct({
   windowId: Schema.String,
   specId: Schema.String,
@@ -27,7 +52,15 @@ export const DecisionWindowSchema = Schema.Struct({
   participants: Schema.Array(Schema.String),
   allowedActions: Schema.Array(Schema.String),
   openedAtRevision: Schema.Int,
-  logicalTime: Schema.Int
+  logicalTime: Schema.Int,
+  publicOpenedAtRevision: Schema.optionalKey(Schema.Int),
+  publicLogicalTime: Schema.optionalKey(Schema.Int),
+  mode: Schema.optional(WindowModeSchema),
+  visibility: Schema.optional(WindowVisibilitySchema),
+  revisionPolicy: Schema.optional(RevisionPolicySchema),
+  deadlineAtMs: Schema.optional(Schema.NullOr(Schema.Int)),
+  submissions: Schema.optional(Schema.Record(Schema.String, WindowSubmissionSchema)),
+  nextSubmissionOrder: Schema.optional(Schema.Int)
 })
 
 export type DecisionWindow = typeof DecisionWindowSchema["Type"]
@@ -133,6 +166,8 @@ export interface Snapshot<S> {
   readonly queue: readonly ScheduledEvent[]
   readonly randomState: Json
   readonly nextEventSeq: number
+  readonly nextWindowSeq?: number
+  readonly privateSteps?: number
 }
 
 export const makeSnapshotSchema = <S>(
@@ -149,7 +184,9 @@ export const makeSnapshotSchema = <S>(
     pending: Schema.Array(DecisionWindowSchema),
     queue: Schema.Array(ScheduledEventSchema),
     randomState: Schema.Json,
-    nextEventSeq: Schema.Int
+    nextEventSeq: Schema.Int,
+    nextWindowSeq: Schema.optionalKey(Schema.Int),
+    privateSteps: Schema.optionalKey(Schema.Int)
   })
 
 export interface DomainEventInput {
@@ -166,12 +203,34 @@ export interface TransitionResult<S> {
   readonly chanceRecords: readonly ChanceRecord[]
 }
 
+export const DeadlineInputSchema = Schema.Struct({
+  id: Schema.String,
+  windowId: Schema.String,
+  observedAtMs: Schema.Int
+})
+
+export type DeadlineInput = typeof DeadlineInputSchema["Type"]
+
+export const WithdrawInputSchema = Schema.Struct({
+  id: Schema.String,
+  windowId: Schema.String,
+  playerId: Schema.String
+})
+
+export type WithdrawInput = typeof WithdrawInputSchema["Type"]
+
 export const ReplayEntrySchema = Schema.Union([
   Schema.TaggedStruct("Command", {
     command: CommandSchema
   }),
   Schema.TaggedStruct("Chance", {
     record: ChanceRecordSchema
+  }),
+  Schema.TaggedStruct("Deadline", {
+    deadline: DeadlineInputSchema
+  }),
+  Schema.TaggedStruct("Withdraw", {
+    withdraw: WithdrawInputSchema
   })
 ])
 

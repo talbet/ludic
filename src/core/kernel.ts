@@ -8,11 +8,13 @@ import {
   type SelectionQueryResult
 } from "../actions/index.js"
 import { ChanceService, createPrngState } from "../probability/index.js"
-import type { GameDefinition } from "./definition.js"
+import type { GameDefinition, ResolvedSubmission } from "./definition.js"
 import {
   ActionNotAllowedError,
   ActionNotFoundError,
   ActionSchemaError,
+  DeadlineNotConfiguredError,
+  DeadlineNotReachedError,
   ExecutionBudgetExceededError,
   GameAlreadyFinishedError,
   IllegalActionError,
@@ -20,15 +22,20 @@ import {
   ReplayMismatchError,
   SnapshotDecodeError,
   SnapshotVersionMismatchError,
+  SubmissionLockedError,
   UnauthorizedParticipantError,
   WindowNotFoundError,
+  WithdrawalNotAllowedError,
   type GameError
 } from "./errors.js"
 import {
+  DeadlineInputSchema,
   EventVisibility,
   makeSnapshotSchema,
+  WithdrawInputSchema,
   type ChanceRecord,
   type Command,
+  type DeadlineInput,
   type DecisionWindow,
   type DomainEventInput,
   type Frame,
@@ -36,8 +43,63 @@ import {
   type Json,
   type ReplayLog,
   type Snapshot,
-  type TransitionResult
+  type TransitionResult,
+  type WindowSubmission,
+  type WithdrawInput
 } from "./types.js"
+
+export const cloneStrictJson = (
+  value: unknown,
+  seen: Set<object> = new Set()
+): Json => {
+  if (value === null) return null
+  switch (typeof value) {
+    case "boolean":
+    case "string":
+      return value
+    case "number":
+      if (!Number.isFinite(value)) {
+        throw new Error(`Non-finite number (${String(value)}) is not valid JSON`)
+      }
+      return value
+    case "object": {
+      if (seen.has(value)) {
+        throw new Error("Circular reference is not valid JSON")
+      }
+      seen.add(value)
+      try {
+        if (Array.isArray(value)) {
+          const out: Json[] = new Array(value.length)
+          for (let i = 0; i < value.length; i++) {
+            if (!(i in value)) {
+              throw new Error(`Sparse array hole at index ${i} is not valid JSON`)
+            }
+            out[i] = cloneStrictJson(value[i], seen)
+          }
+          return out
+        }
+        const proto = Object.getPrototypeOf(value)
+        if (proto !== Object.prototype && proto !== null) {
+          throw new Error("Non-plain object is not valid JSON")
+        }
+        const out: Record<string, Json> = {}
+        for (const key of Object.keys(value)) {
+          Object.defineProperty(out, key, {
+            value: cloneStrictJson((value as Record<string, unknown>)[key], seen),
+            writable: true,
+            enumerable: true,
+            configurable: true
+          })
+        }
+        return out
+      } finally {
+        seen.delete(value)
+      }
+    }
+    default:
+      throw new Error(`Value of type "${typeof value}" is not valid JSON`)
+  }
+}
 
 export const DEFAULT_EXECUTION_BUDGET = 10_000
 
@@ -114,7 +176,8 @@ export const createInitialSnapshot = <S>(
         pending: [],
         queue: [],
         randomState,
-        nextEventSeq: 1
+        nextEventSeq: 1,
+        nextWindowSeq: 1
       }
     },
     catch: (error) =>
@@ -404,23 +467,85 @@ export const advance = <S>(
                   message: `Decision "${spec.id}" at instruction "${decInstr.id}" resolved zero participants`
                 })
               }
+              const seenParticipants = new Set<string>()
+              for (const pid of participants) {
+                if (seenParticipants.has(pid)) {
+                  return yield* new InvalidFlowProgramError({
+                    message: `Decision "${spec.id}" at instruction "${decInstr.id}" resolved duplicate participant "${pid}"`
+                  })
+                }
+                seenParticipants.add(pid)
+              }
               const nextLogicalTime = snapshot.logicalTime + 1
               const nextRevision = snapshot.revision + 1
+              const mode = spec.mode ?? "single"
+              const visibility = spec.visibility ?? "public"
+              const revisionPolicy = spec.revisionPolicy ?? "locked"
+              const deadlineAtMs = spec.deadlineAtMs
+                ? spec.deadlineAtMs(snapshot.world)
+                : null
+              if (deadlineAtMs !== null && !Number.isSafeInteger(deadlineAtMs)) {
+                return yield* new InvalidFlowProgramError({
+                  message: `Decision "${spec.id}" produced non-integer deadlineAtMs: ${String(deadlineAtMs)}`
+                })
+              }
+              if (spec.completion?._tag === "DeadlineOnly" && deadlineAtMs === null) {
+                return yield* new InvalidFlowProgramError({
+                  message: `Decision "${spec.id}" uses DeadlineOnly completion but resolved null deadlineAtMs`
+                })
+              }
+              if (
+                spec.completion?._tag === "Quorum" &&
+                spec.completion.count > participants.length &&
+                deadlineAtMs === null
+              ) {
+                return yield* new InvalidFlowProgramError({
+                  message: `Decision "${spec.id}" Quorum(${spec.completion.count}) is unreachable for ${participants.length} participant(s) without a deadline`
+                })
+              }
+              const isExtended =
+                mode !== "single" ||
+                visibility !== "public" ||
+                revisionPolicy !== "locked" ||
+                deadlineAtMs !== null
+
+              const hasWindowSeq = snapshot.nextWindowSeq !== undefined
+              const windowId = hasWindowSeq
+                ? `win-${snapshot.nextWindowSeq}-${decInstr.id}`
+                : `win-${nextLogicalTime}-${decInstr.id}`
+              const privateSteps = snapshot.privateSteps ?? 0
               const window: DecisionWindow = {
-                windowId: `win-${nextLogicalTime}-${decInstr.id}`,
+                windowId,
                 specId: spec.id,
                 instructionId: decInstr.id,
                 participants: [...participants],
                 allowedActions: [...spec.actions],
                 openedAtRevision: nextRevision,
-                logicalTime: nextLogicalTime
+                logicalTime: nextLogicalTime,
+                ...(privateSteps > 0
+                  ? {
+                      publicOpenedAtRevision: Math.max(0, nextRevision - privateSteps),
+                      publicLogicalTime: Math.max(0, nextLogicalTime - privateSteps)
+                    }
+                  : {}),
+                ...(isExtended
+                  ? {
+                      mode,
+                      visibility,
+                      revisionPolicy,
+                      deadlineAtMs,
+                      submissions: {},
+                      nextSubmissionOrder: 1
+                    }
+                  : {})
               }
               snapshot = {
                 ...snapshot,
                 status: "waiting",
                 pending: [window],
                 revision: nextRevision,
-                logicalTime: nextLogicalTime
+                logicalTime: nextLogicalTime,
+                ...(hasWindowSeq ? { nextWindowSeq: snapshot.nextWindowSeq! + 1 } : {})
               }
               pushEvents(
                 [
@@ -430,7 +555,15 @@ export const advance = <S>(
                       windowId: window.windowId,
                       specId: window.specId,
                       participants: window.participants,
-                      allowedActions: window.allowedActions
+                      allowedActions: window.allowedActions,
+                      ...(isExtended
+                        ? {
+                            mode,
+                            visibility,
+                            revisionPolicy,
+                            deadlineAtMs
+                          }
+                        : {})
                     },
                     ruleId: spec.id,
                     ...(spec.source ? { source: spec.source } : {})
@@ -479,10 +612,153 @@ export const initGame = <S>(
     })
   })
 
+const decodeRecordedSubmissions = <S>(
+  game: GameDefinition<S, any>,
+  window: DecisionWindow,
+  submissionsMap: Readonly<Record<string, WindowSubmission>>
+): Effect.Effect<ResolvedSubmission[], GameError> =>
+  Effect.gen(function* () {
+    const resolved: ResolvedSubmission[] = []
+    // Order deterministically by window.participants order (preserving submission.order for tie-breakers)
+    for (const participant of window.participants) {
+      if (!Object.hasOwn(submissionsMap, participant)) continue
+      const sub = submissionsMap[participant]!
+      const action = game.actions[sub.actionId]
+      if (!action) {
+        return yield* new ActionNotFoundError({ actionId: sub.actionId })
+      }
+      const actionCodec = getActionJsonCodec(action)
+      const decodedPayload = yield* Effect.try({
+        try: () => Schema.decodeUnknownSync(actionCodec)(sub.payload),
+        catch: (error) =>
+          new ActionSchemaError({
+            actionId: action.id,
+            message: String(error)
+          })
+      })
+      resolved.push({
+        commandId: sub.commandId,
+        playerId: sub.playerId,
+        actionId: sub.actionId,
+        payload: sub.payload,
+        decodedPayload,
+        order: sub.order,
+        timedOut: false
+      })
+    }
+    return resolved
+  })
+
+const isCompletionSatisfied = (
+  completion:
+    | { readonly _tag: "All" }
+    | { readonly _tag: "Quorum"; readonly count: number }
+    | { readonly _tag: "FirstValid" }
+    | { readonly _tag: "DeadlineOnly" },
+  submittedCount: number,
+  participantCount: number
+): boolean => {
+  switch (completion._tag) {
+    case "All":
+      return submittedCount >= participantCount
+    case "Quorum":
+      return submittedCount >= completion.count
+    case "FirstValid":
+      return submittedCount >= 1
+    case "DeadlineOnly":
+      return false
+  }
+}
+
+const validateAndDecodeAction = <S>(
+  game: GameDefinition<S, any>,
+  world: S,
+  playerId: string,
+  actionId: string,
+  rawPayload: Json
+): Effect.Effect<
+  {
+    readonly action: NonNullable<GameDefinition<S, any>["actions"][string]>
+    readonly payload: Json
+    readonly decodedPayload: unknown
+  },
+  GameError
+> =>
+  Effect.gen(function* () {
+    const action = game.actions[actionId]
+    if (!action) {
+      return yield* new ActionNotFoundError({ actionId })
+    }
+
+    if (action.isAvailable && !action.isAvailable(world, playerId)) {
+      return yield* new IllegalActionError({
+        actionId: action.id,
+        playerId,
+        reason: `Action "${action.id}" is not currently available`
+      })
+    }
+
+    const payload = yield* Effect.try({
+      try: () => cloneStrictJson(rawPayload),
+      catch: (error) =>
+        new ActionSchemaError({
+          actionId: action.id,
+          message: `Payload must be valid JSON: ${String(error)}`
+        })
+    })
+
+    const actionCodec = getActionJsonCodec(action)
+    const decodedPayload = yield* Effect.try({
+      try: () => Schema.decodeUnknownSync(actionCodec)(payload),
+      catch: (error) =>
+        new ActionSchemaError({
+          actionId: action.id,
+          message: String(error)
+        })
+    })
+
+    if (action.selections && action.selections.length > 0) {
+      if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+        return yield* new IllegalActionError({
+          actionId: action.id,
+          playerId,
+          reason: `Action "${action.id}" requires an object payload matching its selections`
+        })
+      }
+      const selectionVerdict = validateSelectionPath(
+        action,
+        world,
+        playerId,
+        payload as Readonly<Record<string, Json>>,
+        true
+      )
+      if (!selectionVerdict.ok) {
+        return yield* new IllegalActionError({
+          actionId: action.id,
+          playerId,
+          reason: selectionVerdict.reason
+        })
+      }
+    }
+
+    if (action.validate) {
+      const verdict = action.validate(world, playerId, decodedPayload)
+      if (!verdict.ok) {
+        return yield* new IllegalActionError({
+          actionId: action.id,
+          playerId,
+          reason: verdict.reason
+        })
+      }
+    }
+
+    return { action, payload, decodedPayload }
+  })
+
 export const submitCommand = <S>(
   game: GameDefinition<S, any>,
   snapshot: Snapshot<S>,
-  command: Command,
+  rawCommand: Command,
   options: AdvanceOptions = {}
 ): Effect.Effect<TransitionResult<S>, GameError, ChanceService> =>
   Effect.gen(function* () {
@@ -493,97 +769,208 @@ export const submitCommand = <S>(
     }
 
     const windowIndex = snapshot.pending.findIndex(
-      (w) => w.windowId === command.windowId
+      (w) => w.windowId === rawCommand.windowId
     )
     if (windowIndex === -1) {
       return yield* new WindowNotFoundError({
-        windowId: command.windowId,
+        windowId: rawCommand.windowId,
         openWindowIds: snapshot.pending.map((w) => w.windowId)
       })
     }
 
     const window = snapshot.pending[windowIndex]!
-    if (!window.participants.includes(command.playerId)) {
+    if (!window.participants.includes(rawCommand.playerId)) {
       return yield* new UnauthorizedParticipantError({
-        playerId: command.playerId,
+        playerId: rawCommand.playerId,
         windowId: window.windowId,
         allowedParticipants: window.participants
       })
     }
 
-    if (!window.allowedActions.includes(command.actionId)) {
+    if (!window.allowedActions.includes(rawCommand.actionId)) {
       return yield* new ActionNotAllowedError({
-        actionId: command.actionId,
+        actionId: rawCommand.actionId,
         windowId: window.windowId,
         allowedActions: window.allowedActions
       })
     }
 
-    const action = game.actions[command.actionId]
-    if (!action) {
-      return yield* new ActionNotFoundError({ actionId: command.actionId })
-    }
-
-    if (action.isAvailable && !action.isAvailable(snapshot.world, command.playerId)) {
-      return yield* new IllegalActionError({
-        actionId: action.id,
-        playerId: command.playerId,
-        reason: `Action "${action.id}" is not currently available`
+    const spec = game.decisions[window.specId]
+    if (!spec) {
+      return yield* new InvalidFlowProgramError({
+        message: `Missing decision spec "${window.specId}"`
       })
     }
 
-    const actionCodec = getActionJsonCodec(action)
-    const decodedPayload = yield* Effect.try({
-      try: () => Schema.decodeUnknownSync(actionCodec)(command.payload),
-      catch: (error) =>
-        new ActionSchemaError({
-          actionId: action.id,
-          message: String(error)
-        })
+    const mode = window.mode ?? spec.mode ?? "single"
+    const visibility = window.visibility ?? spec.visibility ?? "public"
+    const revisionPolicy = window.revisionPolicy ?? spec.revisionPolicy ?? "locked"
+    const existingSubmissions = window.submissions ?? {}
+
+    if (
+      mode === "simultaneous" &&
+      revisionPolicy === "locked" &&
+      Object.hasOwn(existingSubmissions, rawCommand.playerId)
+    ) {
+      return yield* new SubmissionLockedError({
+        windowId: window.windowId,
+        playerId: rawCommand.playerId,
+        revisionPolicy
+      })
+    }
+
+    const { action, payload, decodedPayload } = yield* validateAndDecodeAction(
+      game,
+      snapshot.world,
+      rawCommand.playerId,
+      rawCommand.actionId,
+      rawCommand.payload
+    )
+
+    const command: Command = {
+      id: rawCommand.id,
+      windowId: rawCommand.windowId,
+      playerId: rawCommand.playerId,
+      actionId: rawCommand.actionId,
+      payload
+    }
+
+    const isPrivateSubmission =
+      visibility === "private" || (game.information?.hasHiddenState ?? false)
+    const nextLogicalTime = snapshot.logicalTime + 1
+    const nextRevision = snapshot.revision + 1
+    let nextSeq = snapshot.nextEventSeq
+
+    const submittedEvent = buildEvent(nextSeq++, nextLogicalTime, {
+      type: "DecisionSubmitted",
+      payload: {
+        commandId: command.id,
+        windowId: command.windowId,
+        playerId: command.playerId,
+        actionId: command.actionId,
+        payload: command.payload
+      },
+      ruleId: action.id,
+      ...(action.source ? { source: action.source } : {}),
+      ...(isPrivateSubmission
+        ? { visibility: EventVisibility.players([command.playerId]) }
+        : {})
     })
 
-    if (action.selections && action.selections.length > 0) {
-      if (
-        command.payload === null ||
-        typeof command.payload !== "object" ||
-        Array.isArray(command.payload)
-      ) {
-        return yield* new IllegalActionError({
-          actionId: action.id,
+    // Simultaneous collection barrier: validate against shared base snapshot, store submission,
+    // and only resolve jointly once completion policy is satisfied.
+    if (mode === "simultaneous") {
+      const isPrivateWindow = visibility === "private"
+      const currentPrivateSteps = snapshot.privateSteps ?? 0
+      const nextOrder = window.nextSubmissionOrder ?? 1
+      const updatedSubmissions: Record<string, WindowSubmission> = {
+        ...existingSubmissions,
+        [command.playerId]: {
+          commandId: command.id,
           playerId: command.playerId,
-          reason: `Action "${action.id}" requires an object payload matching its selections`
-        })
+          actionId: command.actionId,
+          payload: command.payload,
+          submittedAtRevision: nextRevision,
+          ...(!isPrivateWindow && currentPrivateSteps > 0
+            ? {
+                publicSubmittedAtRevision: Math.max(0, nextRevision - currentPrivateSteps)
+              }
+            : {}),
+          order: nextOrder
+        }
       }
-      const selectionVerdict = validateSelectionPath(
-        action,
-        snapshot.world,
-        command.playerId,
-        command.payload as Readonly<Record<string, Json>>,
-        true
+
+      const completion = spec.completion ?? { _tag: "All" as const }
+      const completeNow = isCompletionSatisfied(
+        completion,
+        Object.keys(updatedSubmissions).length,
+        window.participants.length
       )
-      if (!selectionVerdict.ok) {
-        return yield* new IllegalActionError({
-          actionId: action.id,
-          playerId: command.playerId,
-          reason: selectionVerdict.reason
+
+      if (!completeNow) {
+        const updatedWindow: DecisionWindow = {
+          ...window,
+          submissions: updatedSubmissions,
+          nextSubmissionOrder: nextOrder + 1
+        }
+        const updatedPending = snapshot.pending.map((w, idx) =>
+          idx === windowIndex ? updatedWindow : w
+        )
+        const nextPrivateSteps = currentPrivateSteps + (isPrivateWindow ? 1 : 0)
+        const waitingSnapshot: Snapshot<S> = {
+          ...snapshot,
+          pending: updatedPending,
+          status: "waiting",
+          revision: nextRevision,
+          logicalTime: nextLogicalTime,
+          nextEventSeq: nextSeq,
+          ...(nextPrivateSteps > 0 ? { privateSteps: nextPrivateSteps } : {})
+        }
+        return {
+          snapshot: waitingSnapshot,
+          events: [submittedEvent],
+          chanceRecords: []
+        }
+      }
+
+      if (!spec.resolveJoint) {
+        return yield* new InvalidFlowProgramError({
+          message: `Simultaneous decision "${spec.id}" requires resolveJoint`
         })
+      }
+
+      const topFrame = snapshot.frames[snapshot.frames.length - 1]
+      if (!topFrame || topFrame.instructionId !== window.instructionId) {
+        return yield* new InvalidFlowProgramError({
+          message: `Active stack frame does not match decision window instruction "${window.instructionId}"`
+        })
+      }
+
+      const resolvedSubmissions = yield* decodeRecordedSubmissions(
+        game,
+        window,
+        updatedSubmissions
+      )
+
+      const applied = spec.resolveJoint(snapshot.world, resolvedSubmissions, {
+        windowId: window.windowId,
+        participants: window.participants,
+        timedOutPlayers: [],
+        resolvedBy: "completion"
+      })
+
+      const submissionEvents: GameEvent[] = [submittedEvent]
+      for (const ev of applied.events ?? []) {
+        submissionEvents.push(
+          buildEvent(nextSeq++, nextLogicalTime, {
+            ...ev,
+            ...(ev.ruleId ? {} : { ruleId: spec.id }),
+            ...(ev.source ? {} : spec.source ? { source: spec.source } : {})
+          })
+        )
+      }
+
+      const remainingPending = snapshot.pending.filter((_, idx) => idx !== windowIndex)
+      const postActionSnapshot: Snapshot<S> = {
+        ...snapshot,
+        world: applied.world,
+        frames: snapshot.frames.slice(0, -1),
+        pending: remainingPending,
+        status: remainingPending.length > 0 ? "waiting" : "running",
+        revision: nextRevision,
+        logicalTime: nextLogicalTime,
+        nextEventSeq: nextSeq
+      }
+
+      const advanced = yield* advance(game, postActionSnapshot, options)
+      return {
+        snapshot: advanced.snapshot,
+        events: [...submissionEvents, ...advanced.events],
+        chanceRecords: advanced.chanceRecords
       }
     }
 
-    if (action.validate) {
-      const verdict = action.validate(snapshot.world, command.playerId, decodedPayload)
-      if (!verdict.ok) {
-        return yield* new IllegalActionError({
-          actionId: action.id,
-          playerId: command.playerId,
-          reason: verdict.reason
-        })
-      }
-    }
-
-    const applied = action.apply(snapshot.world, command.playerId, decodedPayload)
-
-    // Pop the active Decision frame that opened this window
+    // Single or Race mode: first valid submission resolves the window immediately
     const topFrame = snapshot.frames[snapshot.frames.length - 1]
     if (!topFrame || topFrame.instructionId !== window.instructionId) {
       return yield* new InvalidFlowProgramError({
@@ -591,27 +978,30 @@ export const submitCommand = <S>(
       })
     }
 
-    const nextLogicalTime = snapshot.logicalTime + 1
-    const nextRevision = snapshot.revision + 1
-    let nextSeq = snapshot.nextEventSeq
+    const applied = spec.resolveJoint
+      ? spec.resolveJoint(
+          snapshot.world,
+          [
+            {
+              commandId: command.id,
+              playerId: command.playerId,
+              actionId: command.actionId,
+              payload: command.payload,
+              decodedPayload,
+              order: 1,
+              timedOut: false
+            }
+          ],
+          {
+            windowId: window.windowId,
+            participants: window.participants,
+            timedOutPlayers: [],
+            resolvedBy: "completion"
+          }
+        )
+      : action.apply(snapshot.world, command.playerId, decodedPayload)
 
-    const submissionEvents: GameEvent[] = [
-      buildEvent(nextSeq++, nextLogicalTime, {
-        type: "DecisionSubmitted",
-        payload: {
-          commandId: command.id,
-          windowId: command.windowId,
-          playerId: command.playerId,
-          actionId: command.actionId,
-          payload: command.payload
-        },
-        ruleId: action.id,
-        ...(action.source ? { source: action.source } : {}),
-        ...(game.information?.hasHiddenState
-          ? { visibility: EventVisibility.players([command.playerId]) }
-          : {})
-      })
-    ]
+    const submissionEvents: GameEvent[] = [submittedEvent]
 
     for (const ev of applied.events ?? []) {
       submissionEvents.push(
@@ -641,6 +1031,302 @@ export const submitCommand = <S>(
     return {
       snapshot: advanced.snapshot,
       events: [...submissionEvents, ...advanced.events],
+      chanceRecords: advanced.chanceRecords
+    }
+  })
+
+export const withdrawSubmission = <S>(
+  game: GameDefinition<S, any>,
+  snapshot: Snapshot<S>,
+  rawInput: WithdrawInput
+): Effect.Effect<TransitionResult<S>, GameError> =>
+  Effect.gen(function* () {
+    yield* assertSnapshotCompatible(game, snapshot)
+
+    const input = yield* Effect.try({
+      try: () => Schema.decodeUnknownSync(WithdrawInputSchema)(rawInput),
+      catch: (error) =>
+        new ActionSchemaError({
+          actionId: "withdrawSubmission",
+          message: String(error)
+        })
+    })
+
+    if (snapshot.status === "finished") {
+      return yield* new GameAlreadyFinishedError({ gameId: game.id })
+    }
+
+    const windowIndex = snapshot.pending.findIndex(
+      (w) => w.windowId === input.windowId
+    )
+    if (windowIndex === -1) {
+      return yield* new WindowNotFoundError({
+        windowId: input.windowId,
+        openWindowIds: snapshot.pending.map((w) => w.windowId)
+      })
+    }
+
+    const window = snapshot.pending[windowIndex]!
+    if (!window.participants.includes(input.playerId)) {
+      return yield* new UnauthorizedParticipantError({
+        playerId: input.playerId,
+        windowId: window.windowId,
+        allowedParticipants: window.participants
+      })
+    }
+
+    const spec = game.decisions[window.specId]
+    const revisionPolicy = window.revisionPolicy ?? spec?.revisionPolicy ?? "locked"
+    if (revisionPolicy !== "withdrawable") {
+      return yield* new WithdrawalNotAllowedError({
+        windowId: window.windowId,
+        playerId: input.playerId,
+        reason: `Window revisionPolicy is "${revisionPolicy}", not "withdrawable"`
+      })
+    }
+
+    const existing = window.submissions ?? {}
+    if (!Object.hasOwn(existing, input.playerId)) {
+      return yield* new WithdrawalNotAllowedError({
+        windowId: window.windowId,
+        playerId: input.playerId,
+        reason: "No submission to withdraw"
+      })
+    }
+
+    const nextSubmissions: Record<string, WindowSubmission> = {}
+    for (const [k, v] of Object.entries(existing)) {
+      if (k !== input.playerId) nextSubmissions[k] = v
+    }
+
+    const nextLogicalTime = snapshot.logicalTime + 1
+    const nextRevision = snapshot.revision + 1
+    const nextSeq = snapshot.nextEventSeq
+    const visibility = window.visibility ?? spec?.visibility ?? "public"
+    const isPrivate =
+      visibility === "private" || (game.information?.hasHiddenState ?? false)
+
+    const withdrawEvent = buildEvent(nextSeq, nextLogicalTime, {
+      type: "SubmissionWithdrawn",
+      payload: {
+        withdrawId: input.id,
+        windowId: window.windowId,
+        playerId: input.playerId
+      },
+      ruleId: window.specId,
+      ...(isPrivate
+        ? { visibility: EventVisibility.players([input.playerId]) }
+        : {})
+    })
+
+    const updatedWindow: DecisionWindow = {
+      ...window,
+      submissions: nextSubmissions
+    }
+    const updatedPending = snapshot.pending.map((w, idx) =>
+      idx === windowIndex ? updatedWindow : w
+    )
+
+    const nextPrivateSteps =
+      (snapshot.privateSteps ?? 0) + (visibility === "private" ? 1 : 0)
+
+    return {
+      snapshot: {
+        ...snapshot,
+        pending: updatedPending,
+        revision: nextRevision,
+        logicalTime: nextLogicalTime,
+        nextEventSeq: nextSeq + 1,
+        ...(nextPrivateSteps > 0 ? { privateSteps: nextPrivateSteps } : {})
+      },
+      events: [withdrawEvent],
+      chanceRecords: []
+    }
+  })
+
+export const triggerDeadline = <S>(
+  game: GameDefinition<S, any>,
+  snapshot: Snapshot<S>,
+  rawInput: DeadlineInput,
+  options: AdvanceOptions = {}
+): Effect.Effect<TransitionResult<S>, GameError, ChanceService> =>
+  Effect.gen(function* () {
+    yield* assertSnapshotCompatible(game, snapshot)
+
+    const input = yield* Effect.try({
+      try: () => Schema.decodeUnknownSync(DeadlineInputSchema)(rawInput),
+      catch: (error) =>
+        new ActionSchemaError({
+          actionId: "triggerDeadline",
+          message: String(error)
+        })
+    })
+
+    if (!Number.isSafeInteger(input.observedAtMs)) {
+      return yield* new ActionSchemaError({
+        actionId: "triggerDeadline",
+        message: `observedAtMs must be a safe integer, got ${String(input.observedAtMs)}`
+      })
+    }
+
+    if (snapshot.status === "finished") {
+      return yield* new GameAlreadyFinishedError({ gameId: game.id })
+    }
+
+    const windowIndex = snapshot.pending.findIndex(
+      (w) => w.windowId === input.windowId
+    )
+    if (windowIndex === -1) {
+      return yield* new WindowNotFoundError({
+        windowId: input.windowId,
+        openWindowIds: snapshot.pending.map((w) => w.windowId)
+      })
+    }
+
+    const window = snapshot.pending[windowIndex]!
+    if (window.deadlineAtMs === undefined || window.deadlineAtMs === null) {
+      return yield* new DeadlineNotConfiguredError({ windowId: window.windowId })
+    }
+
+    if (input.observedAtMs < window.deadlineAtMs) {
+      return yield* new DeadlineNotReachedError({
+        windowId: window.windowId,
+        deadlineAtMs: window.deadlineAtMs,
+        observedAtMs: input.observedAtMs
+      })
+    }
+
+    const spec = game.decisions[window.specId]
+    if (!spec) {
+      return yield* new InvalidFlowProgramError({
+        message: `Missing decision spec "${window.specId}"`
+      })
+    }
+
+    const topFrame = snapshot.frames[snapshot.frames.length - 1]
+    if (!topFrame || topFrame.instructionId !== window.instructionId) {
+      return yield* new InvalidFlowProgramError({
+        message: `Active stack frame does not match decision window instruction "${window.instructionId}"`
+      })
+    }
+
+    const existing = window.submissions ?? {}
+    const timedOutPlayers = window.participants.filter(
+      (p) => !Object.hasOwn(existing, p)
+    )
+
+    const resolvedSubmissions = yield* decodeRecordedSubmissions(
+      game,
+      window,
+      existing
+    )
+
+    const timeoutPolicy = spec.timeoutPolicy ?? { _tag: "Pass" as const }
+    let nextOrder = window.nextSubmissionOrder ?? 1
+
+    if (timeoutPolicy._tag === "DefaultAction") {
+      for (const playerId of timedOutPlayers) {
+        const rawPayload = timeoutPolicy.payload(snapshot.world, playerId)
+        const validated = yield* validateAndDecodeAction(
+          game,
+          snapshot.world,
+          playerId,
+          timeoutPolicy.actionId,
+          rawPayload
+        )
+        resolvedSubmissions.push({
+          commandId: `${input.id}:timeout:${playerId}`,
+          playerId,
+          actionId: validated.action.id,
+          payload: validated.payload,
+          decodedPayload: validated.decodedPayload,
+          order: nextOrder++,
+          timedOut: true
+        })
+      }
+    }
+
+    // Re-sort deterministically by window.participants order
+    const participantIndex = new Map<string, number>()
+    window.participants.forEach((p, idx) => participantIndex.set(p, idx))
+    resolvedSubmissions.sort(
+      (a, b) =>
+        (participantIndex.get(a.playerId) ?? 0) -
+        (participantIndex.get(b.playerId) ?? 0)
+    )
+
+    let nextWorld = snapshot.world
+    let resolutionDomainEvents: readonly DomainEventInput[] = []
+
+    if (spec.resolveJoint) {
+      const applied = spec.resolveJoint(snapshot.world, resolvedSubmissions, {
+        windowId: window.windowId,
+        participants: window.participants,
+        timedOutPlayers,
+        resolvedBy: "deadline"
+      })
+      nextWorld = applied.world
+      resolutionDomainEvents = applied.events ?? []
+    } else if (
+      timeoutPolicy._tag === "DefaultAction" &&
+      resolvedSubmissions.length > 0
+    ) {
+      const chosen = resolvedSubmissions[0]!
+      const act = game.actions[chosen.actionId]!
+      const applied = act.apply(
+        snapshot.world,
+        chosen.playerId,
+        chosen.decodedPayload
+      )
+      nextWorld = applied.world
+      resolutionDomainEvents = applied.events ?? []
+    }
+
+    const nextLogicalTime = snapshot.logicalTime + 1
+    const nextRevision = snapshot.revision + 1
+    let nextSeq = snapshot.nextEventSeq
+
+    const deadlineEvents: GameEvent[] = [
+      buildEvent(nextSeq++, nextLogicalTime, {
+        type: "DeadlineTriggered",
+        payload: {
+          deadlineId: input.id,
+          windowId: window.windowId,
+          observedAtMs: input.observedAtMs,
+          timedOutPlayers
+        },
+        ruleId: spec.id,
+        ...(spec.source ? { source: spec.source } : {})
+      })
+    ]
+
+    for (const ev of resolutionDomainEvents) {
+      deadlineEvents.push(
+        buildEvent(nextSeq++, nextLogicalTime, {
+          ...ev,
+          ...(ev.ruleId ? {} : { ruleId: spec.id }),
+          ...(ev.source ? {} : spec.source ? { source: spec.source } : {})
+        })
+      )
+    }
+
+    const remainingPending = snapshot.pending.filter((_, idx) => idx !== windowIndex)
+    const postDeadlineSnapshot: Snapshot<S> = {
+      ...snapshot,
+      world: nextWorld,
+      frames: snapshot.frames.slice(0, -1),
+      pending: remainingPending,
+      status: remainingPending.length > 0 ? "waiting" : "running",
+      revision: nextRevision,
+      logicalTime: nextLogicalTime,
+      nextEventSeq: nextSeq
+    }
+
+    const advanced = yield* advance(game, postDeadlineSnapshot, options)
+
+    return {
+      snapshot: advanced.snapshot,
+      events: [...deadlineEvents, ...advanced.events],
       chanceRecords: advanced.chanceRecords
     }
   })
@@ -749,7 +1435,7 @@ export const replayGame = <S>(
 
       while (entryCursor < log.entries.length) {
         const entry = log.entries[entryCursor]!
-        if (entry._tag !== "Command") {
+        if (entry._tag === "Chance") {
           return yield* new ReplayMismatchError({
             step: entryCursor,
             message: `Unexpected unconsumed Chance entry at replay step ${entryCursor}`
@@ -757,11 +1443,15 @@ export const replayGame = <S>(
         }
         entryCursor++
 
-        const stepResult = yield* submitCommand(
-          game,
-          currentSnapshot,
-          entry.command,
-          options
+        const stepResult = yield* Match.value(entry).pipe(
+          Match.tagsExhaustive({
+            Command: (e) =>
+              submitCommand(game, currentSnapshot, e.command, options),
+            Deadline: (e) =>
+              triggerDeadline(game, currentSnapshot, e.deadline, options),
+            Withdraw: (e) =>
+              withdrawSubmission(game, currentSnapshot, e.withdraw)
+          })
         )
         currentSnapshot = stepResult.snapshot
         allEvents.push(...stepResult.events)
@@ -772,7 +1462,7 @@ export const replayGame = <S>(
           if (!expected || expected._tag !== "Chance") {
             return yield* new ReplayMismatchError({
               step: entryCursor,
-              message: `Expected Chance entry for "${rec.instructionId}" after command "${entry.command.id}"`
+              message: `Expected Chance entry for "${rec.instructionId}" after replay step ${entryCursor - 1}`
             })
           }
           entryCursor++
@@ -813,6 +1503,16 @@ export const legalActionsForPlayer = <S>(
 
   for (const window of snapshot.pending) {
     if (!window.participants.includes(playerId)) continue
+    const mode = window.mode ?? "single"
+    const revisionPolicy = window.revisionPolicy ?? "locked"
+    if (
+      mode === "simultaneous" &&
+      revisionPolicy === "locked" &&
+      window.submissions &&
+      Object.hasOwn(window.submissions, playerId)
+    ) {
+      continue
+    }
     for (const actionId of window.allowedActions) {
       const action = game.actions[actionId]
       if (!action) continue
@@ -859,6 +1559,20 @@ export const queryActionChoices = <S>(
         playerId,
         windowId,
         allowedParticipants: window.participants
+      })
+    }
+    const mode = window.mode ?? "single"
+    const revisionPolicy = window.revisionPolicy ?? "locked"
+    if (
+      mode === "simultaneous" &&
+      revisionPolicy === "locked" &&
+      window.submissions &&
+      Object.hasOwn(window.submissions, playerId)
+    ) {
+      return yield* new SubmissionLockedError({
+        windowId: window.windowId,
+        playerId,
+        revisionPolicy
       })
     }
     if (!window.allowedActions.includes(actionId)) {
