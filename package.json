@@ -29,6 +29,10 @@
       "types": "./dist/simulation/index.d.ts",
       "import": "./dist/simulation/index.js"
     },
+    "./information": {
+      "types": "./dist/information/index.d.ts",
+      "import": "./dist/information/index.js"
+    },
     "./devtools": {
       "types": "./dist/devtools/index.d.ts",
       "import": "./dist/devtools/index.js"
@@ -44,6 +48,10 @@
     "./examples/cant-stop": {
       "types": "./dist/examples/cant-stop.d.ts",
       "import": "./dist/examples/cant-stop.js"
+    },
+    "./examples/love-letter": {
+      "types": "./dist/examples/love-letter.d.ts",
+      "import": "./dist/examples/love-letter.js"
     }
   },
   "scripts": {
@@ -53,7 +61,8 @@
     "test:node": "rm -rf dist-test && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js && rm -rf dist-test",
     "test": "bun run typecheck && bun run build && bun run test:bun && bun run test:node",
     "play:ttt": "bun run src/devtools/play.ts tic-tac-toe",
-    "play:cant-stop": "bun run src/devtools/play.ts cant-stop"
+    "play:cant-stop": "bun run src/devtools/play.ts cant-stop",
+    "play:love-letter": "bun run src/devtools/play.ts love-letter"
   },
   "dependencies": {
     "effect": "^4.1.6"
