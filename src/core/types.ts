@@ -42,6 +42,49 @@ export const ScheduledEventSchema = Schema.Struct({
 
 export type ScheduledEvent = typeof ScheduledEventSchema["Type"]
 
+export const EventVisibilitySchema = Schema.Union([
+  Schema.TaggedStruct("Public", {}),
+  Schema.TaggedStruct("Players", {
+    playerIds: Schema.Array(Schema.String),
+    redactedPayload: Schema.optional(Schema.Json)
+  }),
+  Schema.TaggedStruct("Privileged", {
+    redactedPayload: Schema.optional(Schema.Json)
+  })
+])
+
+export type EventVisibility = typeof EventVisibilitySchema["Type"]
+
+export const EventVisibility = {
+  public: { _tag: "Public" } as const,
+  players: (
+    playerIds: readonly string[],
+    redactedPayload?: Json
+  ): EventVisibility => ({
+    _tag: "Players",
+    playerIds: [...playerIds],
+    ...(redactedPayload !== undefined ? { redactedPayload } : {})
+  }),
+  privileged: (redactedPayload?: Json): EventVisibility => ({
+    _tag: "Privileged",
+    ...(redactedPayload !== undefined ? { redactedPayload } : {})
+  })
+} as const
+
+export const ViewerSchema = Schema.Union([
+  Schema.TaggedStruct("Player", { playerId: Schema.String }),
+  Schema.TaggedStruct("Public", {}),
+  Schema.TaggedStruct("Privileged", {})
+])
+
+export type Viewer = typeof ViewerSchema["Type"]
+
+export const Viewer = {
+  player: (playerId: string): Viewer => ({ _tag: "Player", playerId }),
+  public: { _tag: "Public" } as const,
+  privileged: { _tag: "Privileged" } as const
+} as const
+
 export const GameEventSchema = Schema.Struct({
   id: Schema.String,
   seq: Schema.Int,
@@ -49,7 +92,8 @@ export const GameEventSchema = Schema.Struct({
   type: Schema.String,
   payload: Schema.Json,
   ruleId: Schema.optional(Schema.String),
-  source: Schema.optional(RuleSourceSchema)
+  source: Schema.optional(RuleSourceSchema),
+  visibility: Schema.optional(EventVisibilitySchema)
 })
 
 export type GameEvent = typeof GameEventSchema["Type"]
@@ -113,6 +157,7 @@ export interface DomainEventInput {
   readonly payload?: Json
   readonly ruleId?: string
   readonly source?: RuleSource
+  readonly visibility?: EventVisibility
 }
 
 export interface TransitionResult<S> {

@@ -25,6 +25,7 @@ import {
   type GameError
 } from "./errors.js"
 import {
+  EventVisibility,
   makeSnapshotSchema,
   type ChanceRecord,
   type Command,
@@ -62,11 +63,12 @@ const buildEvent = (
   type: input.type,
   payload: input.payload ?? null,
   ...(input.ruleId ? { ruleId: input.ruleId } : {}),
-  ...(input.source ? { source: input.source } : {})
+  ...(input.source ? { source: input.source } : {}),
+  ...(input.visibility ? { visibility: input.visibility } : {})
 })
 
 const assertSnapshotCompatible = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   snapshot: Snapshot<S>
 ): Effect.Effect<void, SnapshotVersionMismatchError> =>
   snapshot.gameId === game.id && snapshot.gameVersion === game.version
@@ -80,7 +82,7 @@ const assertSnapshotCompatible = <S>(
       )
 
 export const createInitialSnapshot = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   options: InitOptions<S> = {}
 ): Effect.Effect<Snapshot<S>, SnapshotDecodeError> =>
   Effect.try({
@@ -122,7 +124,7 @@ export const createInitialSnapshot = <S>(
   })
 
 export const advance = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   initialSnapshot: Snapshot<S>,
   options: AdvanceOptions = {}
 ): Effect.Effect<TransitionResult<S>, GameError, ChanceService> =>
@@ -355,6 +357,10 @@ export const advance = <S>(
               chanceRecords.push(sampled.record)
 
               const applied = handler.apply(snapshot.world, sampled.outcome)
+              const resolvedVisibility =
+                typeof handler.chanceEventVisibility === "function"
+                  ? handler.chanceEventVisibility(snapshot.world, sampled.outcome)
+                  : handler.chanceEventVisibility
               const nextLogicalTime = snapshot.logicalTime + 1
               snapshot = {
                 ...snapshot,
@@ -372,7 +378,8 @@ export const advance = <S>(
                   outcome: sampled.record.outcome
                 },
                 ruleId: handler.id,
-                ...(handler.source ? { source: handler.source } : {})
+                ...(handler.source ? { source: handler.source } : {}),
+                ...(resolvedVisibility ? { visibility: resolvedVisibility } : {})
               }
               const handlerEvents = (applied.events ?? []).map((e) => ({
                 ...e,
@@ -462,7 +469,7 @@ export const advance = <S>(
   })
 
 export const initGame = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   options: InitOptions<S> = {}
 ): Effect.Effect<TransitionResult<S>, GameError, ChanceService> =>
   Effect.gen(function* () {
@@ -473,7 +480,7 @@ export const initGame = <S>(
   })
 
 export const submitCommand = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   snapshot: Snapshot<S>,
   command: Command,
   options: AdvanceOptions = {}
@@ -599,7 +606,10 @@ export const submitCommand = <S>(
           payload: command.payload
         },
         ruleId: action.id,
-        ...(action.source ? { source: action.source } : {})
+        ...(action.source ? { source: action.source } : {}),
+        ...(game.information?.hasHiddenState
+          ? { visibility: EventVisibility.players([command.playerId]) }
+          : {})
       })
     ]
 
@@ -636,7 +646,7 @@ export const submitCommand = <S>(
   })
 
 export const encodeSnapshot = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   snapshot: Snapshot<S>
 ): Effect.Effect<Json, SnapshotDecodeError> =>
   Effect.try({
@@ -649,7 +659,7 @@ export const encodeSnapshot = <S>(
   })
 
 export const serializeSnapshot = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   snapshot: Snapshot<S>
 ): Effect.Effect<string, SnapshotDecodeError> =>
   encodeSnapshot(game, snapshot).pipe(
@@ -657,7 +667,7 @@ export const serializeSnapshot = <S>(
   )
 
 export const deserializeSnapshot = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   input: string | Json
 ): Effect.Effect<Snapshot<S>, SnapshotDecodeError | SnapshotVersionMismatchError> =>
   Effect.gen(function* () {
@@ -688,7 +698,7 @@ export const deserializeSnapshot = <S>(
   })
 
 export const replayGame = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   log: ReplayLog,
   options: AdvanceOptions = {}
 ): Effect.Effect<TransitionResult<S>, GameError> =>
@@ -793,7 +803,7 @@ export interface LegalActionGroup {
 }
 
 export const legalActionsForPlayer = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   snapshot: Snapshot<S>,
   playerId: string,
   maxPerAction = 256
@@ -828,7 +838,7 @@ export const legalActionsForPlayer = <S>(
 }
 
 export const queryActionChoices = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   snapshot: Snapshot<S>,
   windowId: string,
   playerId: string,

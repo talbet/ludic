@@ -16,8 +16,15 @@ import {
   type Distribution,
   type DistributionManifest
 } from "../probability/index.js"
-import { InvalidFlowProgramError } from "./errors.js"
-import type { DomainEventInput, Json, RuleSource } from "./types.js"
+import { InvalidFlowProgramError, type GameError } from "./errors.js"
+import type {
+  DomainEventInput,
+  EventVisibility,
+  GameEvent,
+  Json,
+  RuleSource,
+  Viewer
+} from "./types.js"
 
 export interface PredicateSpec<S> {
   readonly id: string
@@ -48,13 +55,29 @@ export interface ChanceHandlerSpec<S, A = any> {
   readonly id: string
   readonly description: string
   readonly source?: RuleSource
+  readonly chanceEventVisibility?:
+    | EventVisibility
+    | ((world: S, outcome: A) => EventVisibility)
   readonly apply: (
     world: S,
     outcome: A
   ) => { readonly world: S; readonly events?: readonly DomainEventInput[] }
 }
 
-export interface GameDefinitionInput<S> {
+export interface SafeErrorView {
+  readonly code: string
+  readonly message: string
+}
+
+export interface InformationPolicy<S, Obs = Json> {
+  readonly hasHiddenState: boolean
+  readonly observeWorld: (world: S, viewer: Viewer) => Obs
+  readonly formatObservation?: (observation: Obs, viewer: Viewer) => string
+  readonly projectEvent?: (event: GameEvent, viewer: Viewer) => GameEvent | null
+  readonly sanitizeError?: (error: GameError, viewer: Viewer) => SafeErrorView
+}
+
+export interface GameDefinitionInput<S, Obs = S> {
   readonly id: string
   readonly version: string
   readonly description: string
@@ -67,6 +90,7 @@ export interface GameDefinitionInput<S> {
   readonly transitions?: readonly TransitionSpec<S>[]
   readonly distributions?: readonly AnyDistribution[]
   readonly chanceHandlers?: readonly ChanceHandlerSpec<S, any>[]
+  readonly information?: InformationPolicy<S, Obs>
   readonly formatWorld?: (world: S) => string
   readonly getOutcome?: (world: S) => {
     readonly winner: string | null
@@ -76,7 +100,7 @@ export interface GameDefinitionInput<S> {
   }
 }
 
-export interface GameDefinition<S> {
+export interface GameDefinition<S, Obs = S> {
   readonly id: string
   readonly version: string
   readonly description: string
@@ -89,8 +113,9 @@ export interface GameDefinition<S> {
   readonly transitions: Readonly<Record<string, TransitionSpec<S>>>
   readonly distributions: Readonly<Record<string, AnyDistribution>>
   readonly chanceHandlers: Readonly<Record<string, ChanceHandlerSpec<S, any>>>
+  readonly information?: InformationPolicy<S, Obs>
   readonly formatWorld?: (world: S) => string
-  readonly getOutcome?: GameDefinitionInput<S>["getOutcome"]
+  readonly getOutcome?: GameDefinitionInput<S, Obs>["getOutcome"]
 }
 
 const indexById = <T extends { readonly id: string }>(
@@ -119,9 +144,9 @@ const indexById = <T extends { readonly id: string }>(
     return Effect.succeed(out)
   })
 
-export const defineGame = <S>(
-  input: GameDefinitionInput<S>
-): Effect.Effect<GameDefinition<S>, InvalidFlowProgramError> =>
+export const defineGame = <S, Obs = S>(
+  input: GameDefinitionInput<S, Obs>
+): Effect.Effect<GameDefinition<S, Obs>, InvalidFlowProgramError> =>
   Effect.gen(function* () {
     if (input.id.trim().length === 0) {
       return yield* new InvalidFlowProgramError({
@@ -215,13 +240,15 @@ export const defineGame = <S>(
       transitions,
       distributions,
       chanceHandlers,
+      ...(input.information ? { information: input.information } : {}),
       ...(input.formatWorld ? { formatWorld: input.formatWorld } : {}),
       ...(input.getOutcome ? { getOutcome: input.getOutcome } : {})
     }
   })
 
-export const defineGameSync = <S>(input: GameDefinitionInput<S>): GameDefinition<S> =>
-  Effect.runSync(defineGame(input))
+export const defineGameSync = <S, Obs = S>(
+  input: GameDefinitionInput<S, Obs>
+): GameDefinition<S, Obs> => Effect.runSync(defineGame(input))
 
 export interface RuleReference {
   readonly kind: "action" | "decision" | "predicate" | "transition" | "chanceHandler"
@@ -234,6 +261,7 @@ export interface GameManifest {
   readonly id: string
   readonly version: string
   readonly description: string
+  readonly hasHiddenInformation: boolean
   readonly flow: FlowProgram
   readonly actions: readonly ActionManifest[]
   readonly decisions: readonly {
@@ -256,7 +284,7 @@ export interface GameManifest {
   readonly rules: readonly RuleReference[]
 }
 
-export const inspectGame = <S>(game: GameDefinition<S>): GameManifest => {
+export const inspectGame = <S, Obs>(game: GameDefinition<S, Obs>): GameManifest => {
   const rules: RuleReference[] = []
 
   const collect = (
@@ -285,6 +313,7 @@ export const inspectGame = <S>(game: GameDefinition<S>): GameManifest => {
     id: game.id,
     version: game.version,
     description: game.description,
+    hasHiddenInformation: game.information?.hasHiddenState ?? false,
     flow: game.program,
     actions: Object.values(game.actions).map(describeAction),
     decisions: Object.values(game.decisions).map((d) => ({
@@ -308,10 +337,10 @@ export const inspectGame = <S>(game: GameDefinition<S>): GameManifest => {
   }
 }
 
-export const projectGameSummary = <S>(game: GameDefinition<S>): string => {
+export const projectGameSummary = <S, Obs>(game: GameDefinition<S, Obs>): string => {
   const manifest = inspectGame(game)
   const lines: string[] = [
-    `GAME ${manifest.id} v${manifest.version}`,
+    `GAME ${manifest.id} v${manifest.version}${manifest.hasHiddenInformation ? " [hidden-information]" : ""}`,
     `  ${manifest.description}`,
     "",
     "FLOW",

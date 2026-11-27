@@ -381,6 +381,150 @@ export const Distribution = {
         return combined
       }
     }
+  },
+
+  /**
+   * Uniform random permutation (unbiased Fisher-Yates shuffle) of a finite multiset of items.
+   * Schema validates exact length and exact item multiset membership using canonical structural keys.
+   */
+  permutation<A extends Json>(
+    id: string,
+    items: readonly A[],
+    itemSchema: Schema.Codec<A, Json, never, never>,
+    description = `Uniform permutation of ${items.length} items`
+  ): Distribution<readonly A[]> {
+    const canonicalKey = (value: unknown): string => {
+      if (value === null || typeof value !== "object") {
+        return JSON.stringify(value)
+      }
+      if (Array.isArray(value)) {
+        return `[${value.map(canonicalKey).join(",")}]`
+      }
+      const obj = value as Record<string, unknown>
+      const keys = Object.keys(obj).sort()
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(",")}}`
+    }
+
+    const n = items.length
+    const expectedCounts = new Map<string, number>()
+    for (const item of items) {
+      const key = canonicalKey(item)
+      expectedCounts.set(key, (expectedCounts.get(key) ?? 0) + 1)
+    }
+
+    // Compute exact distinct multiset permutation count if it fits safely
+    const factorial = (k: number): bigint => {
+      let acc = 1n
+      for (let i = 2n; i <= BigInt(k); i++) acc *= i
+      return acc
+    }
+    let countBig = factorial(n)
+    for (const freq of expectedCounts.values()) {
+      countBig /= factorial(freq)
+    }
+    const exactSupportSize =
+      countBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(countBig) : null
+
+    const multisetFilter = Schema.makeFilter<readonly A[]>((candidate) => {
+      if (candidate.length !== n) {
+        return `Expected permutation of length ${n}, got ${candidate.length}`
+      }
+      const seen = new Map<string, number>()
+      for (const item of candidate) {
+        const key = canonicalKey(item)
+        seen.set(key, (seen.get(key) ?? 0) + 1)
+      }
+      if (seen.size !== expectedCounts.size) {
+        return `Candidate elements do not match expected multiset`
+      }
+      for (const [k, v] of expectedCounts) {
+        if (seen.get(k) !== v) {
+          return `Element ${k} count mismatch: expected ${v}, got ${seen.get(k) ?? 0}`
+        }
+      }
+      return true
+    })
+
+    const schema = Schema.Array(itemSchema).check(
+      Schema.isMinLength(n),
+      Schema.isMaxLength(n),
+      multisetFilter
+    )
+
+    const shuffleWithPrng = (
+      prng: PrngState
+    ): { readonly outcome: readonly A[]; readonly nextPrng: PrngState } => {
+      const arr = items.slice()
+      let current = prng
+      for (let i = arr.length - 1; i > 0; i--) {
+        const drawn = nextIntInRange(current, 0, i)
+        current = drawn.nextState
+        const tmp = arr[i]!
+        arr[i] = arr[drawn.value]!
+        arr[drawn.value] = tmp
+      }
+      return { outcome: arr, nextPrng: current }
+    }
+
+    return {
+      id,
+      kind: "permutation",
+      description,
+      schema: schema as unknown as Schema.Codec<readonly A[], Json, never, never>,
+      exactSupportSize,
+      parameters: { length: n },
+      sample: shuffleWithPrng,
+      sampleLive: () => {
+        const arr = items.slice()
+        for (let i = arr.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1))
+          const tmp = arr[i]!
+          arr[i] = arr[j]!
+          arr[j] = tmp
+        }
+        return arr
+      },
+      enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
+        if (exactSupportSize === null || exactSupportSize > maxOutcomes) return null
+        if (n === 0) return [{ outcome: [], probability: 1 }]
+
+        const uniqueEntries: { readonly key: string; readonly value: A; count: number }[] = []
+        const byKey = new Map<string, { readonly key: string; readonly value: A; count: number }>()
+        for (const item of items) {
+          const key = canonicalKey(item)
+          const existing = byKey.get(key)
+          if (existing) {
+            existing.count++
+          } else {
+            const entry = { key, value: item, count: 1 }
+            byKey.set(key, entry)
+            uniqueEntries.push(entry)
+          }
+        }
+
+        const p = 1 / exactSupportSize
+        const results: WeightedOutcome<readonly A[]>[] = []
+        const current: A[] = []
+
+        const walk = (): void => {
+          if (current.length === n) {
+            results.push({ outcome: current.slice(), probability: p })
+            return
+          }
+          for (const entry of uniqueEntries) {
+            if (entry.count === 0) continue
+            entry.count--
+            current.push(entry.value)
+            walk()
+            current.pop()
+            entry.count++
+          }
+        }
+
+        walk()
+        return results
+      }
+    }
   }
 } as const
 

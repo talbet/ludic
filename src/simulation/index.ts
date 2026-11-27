@@ -32,7 +32,7 @@ export interface PolicyChoice {
 export interface AgentPolicy<S> {
   readonly name: string
   readonly choose: (context: {
-    readonly game: GameDefinition<S>
+    readonly game: GameDefinition<S, any>
     readonly snapshot: Snapshot<S>
     readonly playerId: string
     readonly legalActions: readonly LegalActionGroup[]
@@ -245,7 +245,7 @@ export const computeSampleStatistics = (values: readonly number[]): SampleStatis
 }
 
 const cloneSnapshotIsolated = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   snapshot: Snapshot<S>,
   rolloutSeed: PrngState
 ): Effect.Effect<Snapshot<S>, GameError> =>
@@ -258,7 +258,7 @@ const cloneSnapshotIsolated = <S>(
   )
 
 const playSingleRollout = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   isolatedStart: Snapshot<S>,
   options: {
     readonly maxDecisions: number
@@ -321,7 +321,7 @@ const playSingleRollout = <S>(
   }).pipe(Effect.provide(ChanceService.seeded))
 
 export const runRollouts = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   baseSnapshot: Snapshot<S>,
   options: RolloutOptions<S>
 ): Effect.Effect<RolloutSummary, GameError> =>
@@ -406,7 +406,7 @@ export interface CompareActionsResult {
 }
 
 export const compareActions = <S>(
-  game: GameDefinition<S>,
+  game: GameDefinition<S, any>,
   baseSnapshot: Snapshot<S>,
   options: RolloutOptions<S> & {
     readonly windowId: string

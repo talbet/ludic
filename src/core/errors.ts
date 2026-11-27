@@ -104,6 +104,30 @@ export class ReplayMismatchError extends Schema.TaggedError<ReplayMismatchError>
   }
 ) {}
 
+export class MissingBeliefModelError extends Schema.TaggedError<MissingBeliefModelError>()(
+  "MissingBeliefModelError",
+  {
+    gameId: Schema.String,
+    message: Schema.String
+  }
+) {}
+
+export class BeliefSamplingError extends Schema.TaggedError<BeliefSamplingError>()(
+  "BeliefSamplingError",
+  {
+    samplerId: Schema.String,
+    message: Schema.String
+  }
+) {}
+
+export class InconsistentBeliefError extends Schema.TaggedError<InconsistentBeliefError>()(
+  "InconsistentBeliefError",
+  {
+    samplerId: Schema.String,
+    message: Schema.String
+  }
+) {}
+
 export type GameError =
   | InvalidFlowProgramError
   | SnapshotVersionMismatchError
@@ -118,3 +142,6 @@ export type GameError =
   | IllegalActionError
   | ChanceError
   | ReplayMismatchError
+  | MissingBeliefModelError
+  | BeliefSamplingError
+  | InconsistentBeliefError

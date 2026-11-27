@@ -37,8 +37,8 @@ interface SessionState<S> {
   readonly acknowledgements: Readonly<Record<string, TransitionResult<S>>>
 }
 
-export interface GameSession<S> {
-  readonly game: GameDefinition<S>
+export interface GameSession<S, Obs = S> {
+  readonly game: GameDefinition<S, Obs>
   readonly getSnapshot: () => Effect.Effect<Snapshot<S>>
   readonly getEvents: () => Effect.Effect<readonly GameEvent[]>
   readonly getReplayLog: () => Effect.Effect<ReplayLog>
@@ -53,10 +53,10 @@ export interface GameSession<S> {
   readonly eventStream: () => Stream.Stream<GameEvent>
 }
 
-export const createSession = <S>(
-  game: GameDefinition<S>,
+export const createSession = <S, Obs = S>(
+  game: GameDefinition<S, Obs>,
   options: InitOptions<S> = {}
-): Effect.Effect<GameSession<S>, GameError, ChanceService> =>
+): Effect.Effect<GameSession<S, Obs>, GameError, ChanceService> =>
   Effect.gen(function* () {
     const rawInitial = yield* createInitialSnapshot(game, options)
     const encodedInitialSnapshot = yield* encodeSnapshot(game, rawInitial)
