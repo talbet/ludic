@@ -1,0 +1,65 @@
+{
+  "name": "ludic",
+  "version": "0.1.0",
+  "description": "Effect-native, headless, deterministic TypeScript game engine",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./flow": {
+      "types": "./dist/flow/index.d.ts",
+      "import": "./dist/flow/index.js"
+    },
+    "./actions": {
+      "types": "./dist/actions/index.d.ts",
+      "import": "./dist/actions/index.js"
+    },
+    "./probability": {
+      "types": "./dist/probability/index.d.ts",
+      "import": "./dist/probability/index.js"
+    },
+    "./simulation": {
+      "types": "./dist/simulation/index.d.ts",
+      "import": "./dist/simulation/index.js"
+    },
+    "./devtools": {
+      "types": "./dist/devtools/index.d.ts",
+      "import": "./dist/devtools/index.js"
+    },
+    "./devtools/cli": {
+      "types": "./dist/devtools/cli.d.ts",
+      "import": "./dist/devtools/cli.js"
+    },
+    "./examples/tic-tac-toe": {
+      "types": "./dist/examples/tic-tac-toe.d.ts",
+      "import": "./dist/examples/tic-tac-toe.js"
+    },
+    "./examples/cant-stop": {
+      "types": "./dist/examples/cant-stop.d.ts",
+      "import": "./dist/examples/cant-stop.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test:bun": "bun test test",
+    "test:node": "rm -rf dist-test && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js && rm -rf dist-test",
+    "test": "bun run typecheck && bun run build && bun run test:bun && bun run test:node",
+    "play:ttt": "bun run src/devtools/play.ts tic-tac-toe",
+    "play:cant-stop": "bun run src/devtools/play.ts cant-stop"
+  },
+  "dependencies": {
+    "effect": "^4.1.6"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

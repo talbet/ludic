@@ -1,0 +1,90 @@
+# Ludic — Staged Implementation Plan
+
+This plan translates [game-engine-manifesto-implementation.md](../game-engine-manifesto-implementation.md) into concrete, verifiable delivery stages.
+
+## Architectural Decisions
+
+- **Effect TS v4 (`effect@^4.1`)**: Uses Effect v4 `Context.Service`, `Layer`, `Schema`, `Schema.TaggedError`, `Schema.toJsonSchemaDocument`, `Match.tagsExhaustive`, `Ref`, and `PubSub`.
+- **JS-Engine Agnostic**: Core modules (`core`, `flow`, `actions`, `probability`, `simulation`, `devtools` protocol, and `examples`) use pure standard ECMAScript + `effect` with zero Bun-specific or Node-specific APIs. Only the interactive CLI entrypoint (`src/devtools/cli.ts`, `src/devtools/play.ts`) uses standard `node:readline/promises` / `node:process`, which run identically in Bun and Node.
+- **Single Package with Subpath Exports**: Follows manifesto §13 ("start with fewer physical packages until APIs stabilise") with clean subpath exports (`ludic`, `ludic/core`, `ludic/flow`, `ludic/actions`, `ludic/probability`, `ludic/simulation`, `ludic/devtools`, `ludic/devtools/cli`, `ludic/examples/*`).
+- **Dual-Runtime Verification**: Every stage runs the full test suite under both **Bun** (`bun test`) and **Node.js** (`node --test` against compiled ESM output) plus strict TypeScript checking (`tsc --noEmit` and `tsc -p tsconfig.build.json`).
+- **Sol-Loop Verification**: Each milestone is reviewed through `sol-loop` before handoff.
+
+---
+
+## Stage 1 — Kernel, Flow, Actions, Replay & Inspector (Implemented in this milestone)
+
+**Reference game:** Tic-tac-toe (`ludic/examples/tic-tac-toe`)
+
+### Deliverables
+1. **Serializable Continuation Kernel (`src/core/`)**:
+   - JSON-serializable `Snapshot<S>` containing `gameId`, `gameVersion`, `revision`, `logicalTime`, `status`, `world`, `frames`, `pending` (`DecisionWindow[]`), `queue` (`ScheduledEvent[]`), `randomState`, and `nextEventSeq`.
+   - Pure step interpreter with exhaustive `Match.tagsExhaustive` instruction dispatch and explicit execution budget enforcement (`ExecutionBudgetExceededError`).
+   - Authoritative `Session` service/handle built on Effect `Ref` + `PubSub` with command idempotency (`command.id`), strict `windowId` validation, atomic commit, snapshot export/import, and event streaming.
+   - Deterministic `replay()` from `ReplayLog` (initial snapshot + commands + chance records).
+   - Typed errors via `Schema.TaggedError` leaving state unchanged on every invalid input.
+2. **Inspectable Flow IR (`src/flow/`)**:
+   - Data-first flow combinators (`sequence`, `branch`, `until`, `repeat`, `decision`, `chance`, `transition`, `complete`) compiled into a flat, validated `FlowProgram` keyed by stable instruction IDs. No closures or suspended generators in game state.
+3. **Inspectable Actions & Progressive Selections (`src/actions/`)**:
+   - `ActionSpec` with Effect `Schema` validation, JSON Schema export (`Schema.toJsonSchemaDocument`), rulebook source traceability (`RuleSource`), progressive dependent selection queries (`querySelectionStep`), and bounded legal-action enumeration (`discoverLegalPayloads`).
+4. **Universal Inspector & Playable CLI (`src/devtools/`)**:
+   - Headless `InspectorSession` protocol: inspect IR/summary, view state, inspect open decision windows, query legal actions and progressive choices, view action JSON Schemas, submit commands, export/import snapshots, and verify replay.
+   - Interactive terminal CLI (`play:ttt`, `play:cant-stop`) driven purely by the generic inspector protocol with zero game-specific UI code.
+5. **Reference Game & Starter Docs (`src/examples/tic-tac-toe.ts`, `docs/`)**:
+   - Complete Tic-tac-toe using declarative flow, progressive `(row, col)` selections, win/draw transitions, and rulebook source annotations.
+   - Starter human + LLM-readable docs (`docs/GUIDE.md`, `docs/llms.txt`).
+
+### Verification Criteria
+- Full game play through to X win, O win, and draw.
+- Snapshot round-trip (`JSON.stringify` -> `JSON.parse` -> `deserializeSnapshot`) at every blocking decision boundary produces identical future trajectories.
+- Duplicate commands return idempotent acknowledgements; illegal/stale/unauthorized commands fail with typed errors and leave state unchanged.
+- Replay from `ReplayLog` matches final snapshot and event sequence byte-for-byte.
+- Execution budget exhaustion raises `ExecutionBudgetExceededError` cleanly.
+
+---
+
+## Stage 2 — Chance, Distributions, Rollouts & Expected-Value Analysis (Implemented in this milestone)
+
+**Reference game:** Can't Stop (`ludic/examples/cant-stop`)
+
+### Deliverables
+1. **Explicit Probability & `ChanceService` (`src/probability/`)**:
+   - Deterministic 32-bit PRNG (`SplitMix32`) stored directly in `Snapshot.randomState` with `forkPrng` for independent rollout streams.
+   - Inspectable `Distribution` constructors: `uniformInt`, `dice`, `bernoulli`, `categorical`, `product`, with Effect `Schema` validation and exact finite enumeration (`enumerate`).
+   - `ChanceService` (`Context.Service`) with replaceable Effect `Layer`s: `ChanceService.seeded`, `ChanceService.fixed`, `ChanceService.replay`, and `ChanceService.live`.
+2. **Isolated Simulation & EV Analysis (`src/simulation/`)**:
+   - `AgentPolicy` protocol (uniform interface for random, heuristic, and future LLM/search agents).
+   - `runRollouts`: isolated Monte Carlo simulation from any snapshot with independent per-rollout seeds (never mutating the source snapshot), returning win rates, mean utility, variance, standard error, 95% confidence interval, sample count, and explicit assumptions.
+   - `evaluateChanceBranches`: exact probability-weighted expectation over finite `Distribution` branches (e.g., exact bust probability & expected column progress for Can't Stop's 1,296 `4d6` outcomes!).
+   - `compareActions`: paired-sample comparison of candidate actions from a decision point (e.g., `rollAgain` vs `stop` in Can't Stop) with shared seeds for variance reduction and explicit uncertainty reporting.
+3. **Reference Game (`src/examples/cant-stop.ts`)**:
+   - Faithful Can't Stop: columns 2–12 with standard heights (3, 5, 7, 9, 11, 13, 11, 9, 7, 5, 3), first to claim 3 columns wins, explicit `4d6` `Chance` instruction, legal dice-pairing discovery (including 3-runner cap and single-column pairing rules), automatic bust resolution, and push-your-luck `rollAgain` / `stop` repeated decision loop.
+   - Inspector CLI integration (`ev` and `rollout` commands work generically on any game!).
+
+### Verification Criteria
+- Exact `4d6` enumeration yields 1,296 outcomes with probabilities summing to 1 and matches theoretical Can't Stop bust probabilities (e.g., 0% bust with <3 active runners on open columns; exact known bust rate when locked to 3 runners like `[2, 3, 12]`).
+- Seeded runs are 100% deterministic across Bun and Node; live runs replay identically via `ChanceService.replay`.
+- Fixed-dice test fixtures deterministically exercise: normal pairing, single-column split when 2 runners active, bust clearing temporary progress while preserving permanent progress, claiming a column clearing opponents' markers, and winning on 3rd claimed column.
+- Rollout simulations never mutate the base snapshot and report consistent statistics under fixed seeds.
+
+---
+
+## Stage 3 — Information Boundaries & Hidden State (Next)
+**Reference game:** Love Letter (reduced original fixture)
+- Player-specific observation projections (`observe(snapshot, viewer)`), hidden event redaction, error-message sanitization, information-safe `BeliefSampler`, and information-leakage conformance tests.
+
+## Stage 4 — Collective & Simultaneous Decisions
+**Reference games:** Modern Art (auctions), 7 Wonders-style drafting
+- Multi-participant decision windows, private simultaneous submission barriers, revision/withdrawal policies, authoritative deadlines (real-world clock recorded as input), conflict & tie resolution, and composable auction helpers (English, sealed first/second-price, Dutch).
+
+## Stage 5 — Automated Resolution, Triggers & Nested Simulation
+**Reference games:** RoboRally, Super Auto Pets-style battle
+- Deterministic event/trigger queue with priority, replacement, cancellation, snapshot semantics, cycle/budget guards, `Flow.simulate` nested games with typed outcome mapping, and mechanic dependency graphs.
+
+## Stage 6 — Complex Flow, Persistence & Multiplayer
+**Reference games:** Small fantasy skirmish, fantasy racing manager
+- `Flow.interrupt` reactions, `Flow.parallel` with explicit merge policies, `Flow.race`, virtual simulation clock, durable persistence adapters, and transport-agnostic multiplayer session adapters.
+
+## Stage 7 — Generalisation & Rulebook-to-Prototype Benchmark
+**Reference scenarios:** Held-out independent rulebooks
+- Stable versioned IR + compact LLM DSL projection, machine-readable `llms-full.txt` and primitive catalog, and automated rulebook-to-prototype evaluation harness.
