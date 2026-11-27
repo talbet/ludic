@@ -1,0 +1,27 @@
+# ludic — LLM Index (Stages 1 & 2)
+
+> Effect-native (`effect` v4), headless, deterministic TypeScript game engine.
+> JS-engine agnostic (verified on Bun and Node.js).
+
+## Key Files
+- `docs/PLAN.md`: 7-stage roadmap and verification criteria.
+- `docs/GUIDE.md`: Mental model, quickstart, and CLI usage.
+- `game-engine-manifesto-implementation.md`: Full architectural manifesto.
+
+## Subpath Exports
+- `ludic/core`: `defineGame`, `defineGameSync`, `initGame`, `advance`, `submitCommand`, `replayGame`, `serializeSnapshot`, `deserializeSnapshot`, `createSession`, `legalActionsForPlayer`, `queryActionChoices`, `inspectGame`, `projectGameSummary`, `GameError` tagged errors.
+- `ludic/flow`: `Flow` (`sequence`, `branch`, `until`, `repeat`, `decision`, `chance`, `transition`, `complete`), `compileFlow`, `formatFlowProgram`.
+- `ludic/actions`: `defineAction`, `querySelectionStep`, `discoverLegalPayloads`, `describeAction`.
+- `ludic/probability`: `Distribution` (`uniformInt`, `dice`, `bernoulli`, `categorical`, `product`), `ChanceService` (`seeded`, `fixed`, `replay`, `live`), `createPrngState`, `forkPrng`.
+- `ludic/simulation`: `runRollouts`, `compareActions`, `evaluateChanceBranches`, `randomPolicy`, `firstLegalPolicy`.
+- `ludic/devtools`: `createInspectorSession`.
+- `ludic/devtools/cli`: `runInteractiveCli`.
+- `ludic/examples/tic-tac-toe`: `TicTacToeGame`.
+- `ludic/examples/cant-stop`: `CantStopGame`, `makeCantStopGame`, `computeLegalPairings`, `exactBustProbability`, `exactNextRollAnalysis`, `cantStopThresholdPolicy`, `evaluateCantStopUtility`.
+
+## Core Invariants
+1. Never store closures, generators, or fibers in `Snapshot.world`; all game state must satisfy `worldSchema` (JSON-serializable).
+2. All `Flow` instruction IDs and registry IDs (`actions`, `decisions`, `predicates`, `transitions`, `distributions`, `chanceHandlers`) are validated at `defineGame`.
+3. Every invalid command fails with a typed `Schema.TaggedError` and leaves the `Snapshot` unchanged.
+4. `Chance` instructions always run through `ChanceService` and emit `ChanceRecord`s so live, seeded, and fixed games replay identically via `replayGame`.
+5. Simulations always serialize/deserialize into isolated snapshots with forked PRNG streams and never mutate live state.
