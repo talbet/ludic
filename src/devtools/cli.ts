@@ -23,6 +23,8 @@ const HELP_TEXT = [
   "  <number>                    Execute the numbered legal action",
   "  select <actionId>           Walk progressive selection steps for an action",
   "  submit <actionId> [json]    Submit an action with an explicit JSON payload",
+  "  withdraw                    Withdraw your submission in a withdrawable window",
+  "  deadline [observedAtMs]     Trigger an open window's authoritative deadline",
   "  view <privileged|public|playerId|auto>",
   "                              Switch observation perspective (hidden-info safe)",
   "  state                       Show current formatted state and pending windows",
@@ -50,14 +52,27 @@ export const runInteractiveCli = async <S, Obs = S>(
   )
 
   const hasHidden = game.information?.hasHiddenState ?? false
-  // For hidden-info games, default to "auto" (follow active player's safe view) unless overridden
+  const hasPrivateWindows = Object.values(game.decisions).some(
+    (d) => d.visibility === "private"
+  )
+  const hasSimultaneousWindows = Object.values(game.decisions).some(
+    (d) => d.mode === "simultaneous"
+  )
+  const requiresPrivacyGuard = hasHidden || hasPrivateWindows
+  // Default to "auto" (follow next unsubmitted player's safe view) for hidden-info, private, or simultaneous games
   let viewerMode: "auto" | Viewer =
-    options.initialViewer ?? (hasHidden ? "auto" : Viewer.privileged)
+    options.initialViewer ??
+    (requiresPrivacyGuard || hasSimultaneousWindows ? "auto" : Viewer.privileged)
 
   const resolveCurrentViewer = async (): Promise<Viewer> => {
     if (viewerMode !== "auto") return viewerMode
     const snap = await Effect.runPromise(inspector.session.getSnapshot())
-    const active = snap.pending[0]?.participants[0]
+    const win = snap.pending[0]
+    if (!win) return Viewer.public
+    // In simultaneous windows, focus the first participant who has not yet submitted
+    const subs = win.submissions ?? {}
+    const nextPending = win.participants.find((p) => !Object.hasOwn(subs, p))
+    const active = nextPending ?? win.participants[0]
     return active ? Viewer.player(active) : Viewer.public
   }
 
@@ -108,11 +123,19 @@ export const runInteractiveCli = async <S, Obs = S>(
       readonly label: string
     }[] = []
 
+    const firstWin = obs.pendingWindows[0]
+    const firstWinSubs = firstWin?.submissions ?? {}
+    const privilegedActive =
+      firstWin?.mode === "simultaneous"
+        ? firstWin.participants.find((p) => !Object.hasOwn(firstWinSubs, p)) ??
+          firstWin.participants[0] ??
+          null
+        : firstWin?.participants[0] ?? null
     const actingPlayer =
       viewer._tag === "Player"
         ? viewer.playerId
         : viewer._tag === "Privileged"
-          ? obs.pendingWindows[0]?.participants[0] ?? null
+          ? privilegedActive
           : null
 
     if (actingPlayer && obs.legalActions.length > 0) {
@@ -231,7 +254,7 @@ export const runInteractiveCli = async <S, Obs = S>(
 
       if (cmd === "snapshot") {
         const viewer = await resolveCurrentViewer()
-        if (hasHidden && viewer._tag !== "Privileged") {
+        if (requiresPrivacyGuard && viewer._tag !== "Privileged") {
           console.log('Snapshot export requires privileged view (run "view privileged" first).')
           continue
         }
@@ -242,7 +265,7 @@ export const runInteractiveCli = async <S, Obs = S>(
 
       if (cmd === "restore") {
         const viewer = await resolveCurrentViewer()
-        if (hasHidden && viewer._tag !== "Privileged") {
+        if (requiresPrivacyGuard && viewer._tag !== "Privileged") {
           console.log('Snapshot restore requires privileged view (run "view privileged" first).')
           continue
         }
@@ -262,6 +285,10 @@ export const runInteractiveCli = async <S, Obs = S>(
 
       if (cmd === "replay") {
         const viewer = await resolveCurrentViewer()
+        if (requiresPrivacyGuard && viewer._tag !== "Privileged") {
+          console.log('Replay diagnostics require privileged view (run "view privileged" first).')
+          continue
+        }
         const exit = await Effect.runPromiseExit(inspector.verifyReplay())
         if (exit._tag === "Failure") {
           console.log(`Replay verification failed: ${formatFailure(exit.cause, viewer)}`)
@@ -276,55 +303,57 @@ export const runInteractiveCli = async <S, Obs = S>(
         const count = Number.isFinite(samples) && samples > 0 ? samples : 50
         const viewer = await resolveCurrentViewer()
 
-        if (hasHidden) {
+        if (requiresPrivacyGuard) {
           if (viewer._tag === "Public") {
             console.log(
-              'Belief EV analysis requires a player view (run "view <playerId>" or "view auto" first); refusing to use private player observations from public view.'
+              'Belief EV analysis requires a player view with a belief sampler or privileged view (run "view <playerId>" or "view privileged" first); refusing to use private observations from public view.'
             )
             continue
           }
-          const targetPlayer =
-            viewer._tag === "Player"
-              ? viewer.playerId
-              : (await Effect.runPromise(inspector.view())).activePlayer
-          if (!targetPlayer) {
-            console.log("No active player decision to evaluate.")
-            continue
-          }
-          const exit = await Effect.runPromiseExit(
-            inspector.evaluateActionsFromObservation({
-              playerId: targetPlayer,
-              ...(options.belief ? { belief: options.belief } : {}),
-              samples: count,
-              ...(options.observingPolicy ? { policy: options.observingPolicy } : {}),
-              ...(options.evaluate ? { evaluate: options.evaluate } : {})
-            })
-          )
-          if (exit._tag === "Failure") {
-            console.log(`EV analysis failed: ${formatFailure(exit.cause, viewer)}`)
-          } else if (exit.value === null) {
-            console.log("No open decision window to evaluate.")
-          } else {
-            console.log(
-              `Information-safe belief rollout comparison for ${exit.value.playerId} (${count} samples, belief=${exit.value.beliefModel}):`
-            )
-            for (const c of exit.value.candidates) {
-              const s = c.summary.stats
-              const wr =
-                c.summary.winRate !== null
-                  ? ` | winRate=${(c.summary.winRate * 100).toFixed(1)}%`
-                  : ""
+          if (viewer._tag === "Player") {
+            if (!options.belief && !hasHidden) {
               console.log(
-                `  ${c.label}: mean=${s.mean.toFixed(3)} ± ${(1.96 * s.standardError).toFixed(3)} (95% CI [${s.ci95Low.toFixed(3)}, ${s.ci95High.toFixed(3)}])${wr}`
+                'EV analysis for games with private decisions requires a belief sampler or privileged view (run "view privileged" first).'
               )
+              continue
             }
+            const exit = await Effect.runPromiseExit(
+              inspector.evaluateActionsFromObservation({
+                playerId: viewer.playerId,
+                ...(options.belief ? { belief: options.belief } : {}),
+                samples: count,
+                ...(options.observingPolicy ? { policy: options.observingPolicy } : {}),
+                ...(options.evaluate ? { evaluate: options.evaluate } : {})
+              })
+            )
+            if (exit._tag === "Failure") {
+              console.log(`EV analysis failed: ${formatFailure(exit.cause, viewer)}`)
+            } else if (exit.value === null) {
+              console.log("No open decision window to evaluate.")
+            } else {
+              console.log(
+                `Information-safe belief rollout comparison for ${exit.value.playerId} (${count} samples, belief=${exit.value.beliefModel}):`
+              )
+              for (const c of exit.value.candidates) {
+                const s = c.summary.stats
+                const wr =
+                  c.summary.winRate !== null
+                    ? ` | winRate=${(c.summary.winRate * 100).toFixed(1)}%`
+                    : ""
+                console.log(
+                  `  ${c.label}: mean=${s.mean.toFixed(3)} ± ${(1.96 * s.standardError).toFixed(3)} (95% CI [${s.ci95Low.toFixed(3)}, ${s.ci95High.toFixed(3)}])${wr}`
+                )
+              }
+            }
+            continue
           }
-          continue
+          // Privileged view explicitly opts into authoritative analysis below
         }
 
         const exit = await Effect.runPromiseExit(
           inspector.evaluateActions({
             samples: count,
+            ...(viewer._tag === "Privileged" ? { privileged: true } : {}),
             ...(options.policy ? { policy: options.policy } : {}),
             ...(options.evaluate ? { evaluate: options.evaluate } : {})
           })
@@ -354,49 +383,53 @@ export const runInteractiveCli = async <S, Obs = S>(
         const count = Number.isFinite(samples) && samples > 0 ? samples : 50
         const viewer = await resolveCurrentViewer()
 
-        if (hasHidden) {
+        if (requiresPrivacyGuard) {
           if (viewer._tag === "Public") {
             console.log(
-              'Belief rollouts require a player view (run "view <playerId>" or "view auto" first); refusing to use private player observations from public view.'
+              'Belief rollouts require a player view with a belief sampler or privileged view (run "view <playerId>" or "view privileged" first); refusing to use private observations from public view.'
             )
             continue
           }
-          const targetPlayer =
-            viewer._tag === "Player"
-              ? viewer.playerId
-              : (await Effect.runPromise(inspector.view())).activePlayer
-          if (!targetPlayer) {
-            console.log("No player perspective available for belief rollouts.")
+          if (viewer._tag === "Player") {
+            if (!options.belief && !hasHidden) {
+              console.log(
+                'Rollouts for games with private decisions require a belief sampler or privileged view (run "view privileged" first).'
+              )
+              continue
+            }
+            const exit = await Effect.runPromiseExit(
+              inspector.runBeliefRollouts({
+                playerId: viewer.playerId,
+                ...(options.belief ? { belief: options.belief } : {}),
+                samples: count,
+                ...(options.observingPolicy ? { policy: options.observingPolicy } : {}),
+                ...(options.evaluate ? { evaluate: options.evaluate } : {})
+              })
+            )
+            if (exit._tag === "Failure") {
+              console.log(`Rollout failed: ${formatFailure(exit.cause, viewer)}`)
+            } else {
+              const r = exit.value
+              const s = r.stats
+              const wr =
+                r.winRate !== null ? ` | winRate=${(r.winRate * 100).toFixed(1)}%` : ""
+              console.log(
+                `Information-safe belief rollouts for ${r.perspectivePlayerId} (${s.samples} samples, belief=${r.assumptions.beliefModel}, policy=${r.assumptions.defaultPolicy}):`
+              )
+              console.log(
+                `  mean=${s.mean.toFixed(3)} ± ${(1.96 * s.standardError).toFixed(3)} (95% CI [${s.ci95Low.toFixed(3)}, ${s.ci95High.toFixed(3)}])${wr} | completed=${r.completedSamples}, truncated=${r.truncatedSamples}`
+              )
+            }
             continue
           }
-          const exit = await Effect.runPromiseExit(
-            inspector.runBeliefRollouts({
-              playerId: targetPlayer,
-              ...(options.belief ? { belief: options.belief } : {}),
-              samples: count,
-              ...(options.observingPolicy ? { policy: options.observingPolicy } : {}),
-              ...(options.evaluate ? { evaluate: options.evaluate } : {})
-            })
-          )
-          if (exit._tag === "Failure") {
-            console.log(`Rollout failed: ${formatFailure(exit.cause, viewer)}`)
-          } else {
-            const r = exit.value
-            const s = r.stats
-            const wr =
-              r.winRate !== null ? ` | winRate=${(r.winRate * 100).toFixed(1)}%` : ""
-            console.log(
-              `Information-safe belief rollouts for ${r.perspectivePlayerId} (${s.samples} samples, belief=${r.assumptions.beliefModel}, policy=${r.assumptions.defaultPolicy}):`
-            )
-            console.log(
-              `  mean=${s.mean.toFixed(3)} ± ${(1.96 * s.standardError).toFixed(3)} (95% CI [${s.ci95Low.toFixed(3)}, ${s.ci95High.toFixed(3)}])${wr} | completed=${r.completedSamples}, truncated=${r.truncatedSamples}`
-            )
-          }
-          continue
+          // Privileged view explicitly opts into authoritative rollouts below
         }
 
         const v = await Effect.runPromise(inspector.view())
-        const perspective = v.activePlayer ?? v.outcome?.winner
+        const perspective =
+          viewer._tag === "Player"
+            ? viewer.playerId
+            : (v.activePlayer ?? v.outcome?.winner)
         if (!perspective) {
           console.log("No player perspective available for rollouts.")
           continue
@@ -405,6 +438,7 @@ export const runInteractiveCli = async <S, Obs = S>(
           inspector.runRollouts({
             perspectivePlayerId: perspective,
             samples: count,
+            ...(viewer._tag === "Privileged" ? { privileged: true } : {}),
             ...(options.policy ? { policy: options.policy } : {}),
             ...(options.evaluate ? { evaluate: options.evaluate } : {})
           })
@@ -422,6 +456,58 @@ export const runInteractiveCli = async <S, Obs = S>(
           console.log(
             `  mean=${s.mean.toFixed(3)} ± ${(1.96 * s.standardError).toFixed(3)} (95% CI [${s.ci95Low.toFixed(3)}, ${s.ci95High.toFixed(3)}])${wr} | completed=${r.completedSamples}, truncated=${r.truncatedSamples}`
           )
+        }
+        continue
+      }
+
+      if (cmd === "withdraw") {
+        const viewer = await resolveCurrentViewer()
+        const obs = await Effect.runPromise(inspector.observe(viewer))
+        const win = obs.pendingWindows[0]
+        const playerId =
+          viewer._tag === "Player"
+            ? viewer.playerId
+            : viewer._tag === "Privileged"
+              ? win?.participants[0] ?? null
+              : null
+        if (!win || !playerId) {
+          console.log("No pending decision window available for current viewer.")
+          continue
+        }
+        const exit = await Effect.runPromiseExit(
+          inspector.withdraw({ windowId: win.windowId, playerId })
+        )
+        if (exit._tag === "Failure") {
+          console.log(`Withdraw failed: ${formatFailure(exit.cause, viewer)}`)
+        } else {
+          console.log(`Withdrew submission for ${playerId}.`)
+          await refresh()
+        }
+        continue
+      }
+
+      if (cmd === "deadline") {
+        const viewer = await resolveCurrentViewer()
+        const obs = await Effect.runPromise(inspector.observe(viewer))
+        const win = obs.pendingWindows[0]
+        if (!win) {
+          console.log("No pending decision window.")
+          continue
+        }
+        const parsedMs = rest[0] ? Number(rest[0]) : win.deadlineAtMs
+        if (parsedMs === undefined || parsedMs === null || !Number.isSafeInteger(parsedMs)) {
+          console.log("No deadline configured on window; pass an integer timestamp: deadline <ms>")
+          continue
+        }
+        const exit = await Effect.runPromiseExit(
+          inspector
+            .triggerDeadline({ windowId: win.windowId, observedAtMs: parsedMs })
+            .pipe(Effect.provide(chanceLayer))
+        )
+        if (exit._tag === "Failure") {
+          console.log(`Deadline failed: ${formatFailure(exit.cause, viewer)}`)
+        } else {
+          await refresh()
         }
         continue
       }

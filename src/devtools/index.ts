@@ -103,6 +103,16 @@ export interface InspectorSession<S, Obs = S> {
       readonly payload: Json
     }
   ) => Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService>
+  readonly triggerDeadline: (input: {
+    readonly id?: string
+    readonly windowId: string
+    readonly observedAtMs: number
+  }) => Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService>
+  readonly withdraw: (input: {
+    readonly id?: string
+    readonly windowId: string
+    readonly playerId: string
+  }) => Effect.Effect<CommandAcknowledgement<S>, GameError>
   readonly exportSnapshot: () => Effect.Effect<string, GameError>
   readonly restoreSnapshot: (serialized: string | Json) => Effect.Effect<Snapshot<S>, GameError>
   readonly getReplayLog: () => Effect.Effect<ReplayLog>
@@ -163,17 +173,38 @@ export const createInspectorSession = <S, Obs = S>(
 ): Effect.Effect<InspectorSession<S, Obs>, GameError, ChanceService> =>
   Effect.gen(function* () {
     const session = yield* createSession(game, options)
-    let commandCounter = 0
+    const playerSubmitCounters = new Map<string, number>()
+    const playerWithdrawCounters = new Map<string, number>()
+    let deadlineCounter = 0
 
     const manifest = () => inspectGame(game)
     const summary = () => projectGameSummary(game)
+
+    const hasPrivateWindows = Object.values(game.decisions).some(
+      (d) => d.visibility === "private"
+    )
+    const requiresPrivacyGuard =
+      (game.information?.hasHiddenState ?? false) || hasPrivateWindows
+
+    const defaultActivePlayerFor = (snapshot: Snapshot<S>): string | null => {
+      const win = snapshot.pending[0]
+      if (!win) return null
+      if (win.mode === "simultaneous") {
+        const subs = win.submissions ?? {}
+        return (
+          win.participants.find((p) => !Object.hasOwn(subs, p)) ??
+          win.participants[0] ??
+          null
+        )
+      }
+      return win.participants[0] ?? null
+    }
 
     const view = (playerId?: string): Effect.Effect<InspectorView<S>> =>
       Effect.gen(function* () {
         const snapshot = yield* session.getSnapshot()
         const allEvents = yield* session.getEvents()
-        const activePlayer =
-          playerId ?? snapshot.pending[0]?.participants[0] ?? null
+        const activePlayer = playerId ?? defaultActivePlayerFor(snapshot)
         const legal =
           activePlayer !== null
             ? legalActionsForPlayer(game, snapshot, activePlayer)
@@ -247,17 +278,63 @@ export const createInspectorSession = <S, Obs = S>(
           )
         )
 
-    const submit: InspectorSession<S, Obs>["submit"] = (input) => {
-      commandCounter++
-      const cmd: Command = {
-        id: input.id ?? `inspector-cmd-${commandCounter}`,
+    const submit: InspectorSession<S, Obs>["submit"] = (input) =>
+      Effect.gen(function* () {
+        let commandId = input.id
+        if (commandId === undefined) {
+          const snap = yield* session.getSnapshot()
+          const win = snap.pending.find((w) => w.windowId === input.windowId)
+          if (!win) {
+            commandId = `cmd-stale-${input.playerId}`
+          } else {
+            const scope = win.visibility === "private" ? "priv" : "pub"
+            const counterKey = `${scope}:${input.playerId}`
+            const next = (playerSubmitCounters.get(counterKey) ?? 0) + 1
+            playerSubmitCounters.set(counterKey, next)
+            commandId = `cmd-${scope}-${input.playerId}-${next}`
+          }
+        }
+        const cmd: Command = {
+          id: commandId,
+          windowId: input.windowId,
+          playerId: input.playerId,
+          actionId: input.actionId,
+          payload: input.payload
+        }
+        return yield* session.submit(cmd)
+      })
+
+    const triggerDeadlineFn: InspectorSession<S, Obs>["triggerDeadline"] = (input) => {
+      deadlineCounter++
+      return session.triggerDeadline({
+        id: input.id ?? `dl-${deadlineCounter}`,
         windowId: input.windowId,
-        playerId: input.playerId,
-        actionId: input.actionId,
-        payload: input.payload
-      }
-      return session.submit(cmd)
+        observedAtMs: input.observedAtMs
+      })
     }
+
+    const withdrawFn: InspectorSession<S, Obs>["withdraw"] = (input) =>
+      Effect.gen(function* () {
+        let withdrawId = input.id
+        if (withdrawId === undefined) {
+          const snap = yield* session.getSnapshot()
+          const win = snap.pending.find((w) => w.windowId === input.windowId)
+          if (!win) {
+            withdrawId = `wd-stale-${input.playerId}`
+          } else {
+            const scope = win.visibility === "private" ? "priv" : "pub"
+            const counterKey = `${scope}:${input.playerId}`
+            const next = (playerWithdrawCounters.get(counterKey) ?? 0) + 1
+            playerWithdrawCounters.set(counterKey, next)
+            withdrawId = `wd-${scope}-${input.playerId}-${next}`
+          }
+        }
+        return yield* session.withdraw({
+          id: withdrawId,
+          windowId: input.windowId,
+          playerId: input.playerId
+        })
+      })
 
     const verifyReplay = (): Effect.Effect<InspectorReplayVerification, GameError> =>
       Effect.gen(function* () {
@@ -292,16 +369,17 @@ export const createInspectorSession = <S, Obs = S>(
 
     const evaluateActions: InspectorSession<S, Obs>["evaluateActions"] = (opts = {}) =>
       Effect.gen(function* () {
-        if (game.information?.hasHiddenState && !opts.privileged) {
+        if (requiresPrivacyGuard && !opts.privileged) {
           return yield* new MissingBeliefModelError({
             gameId: game.id,
-            message: `Game "${game.id}" has hidden information; use evaluateActionsFromObservation with a BeliefSampler or pass privileged: true explicitly.`
+            message: `Game "${game.id}" has hidden or private information; use evaluateActionsFromObservation with a BeliefSampler or pass privileged: true explicitly.`
           })
         }
         const snapshot = yield* session.getSnapshot()
         const win = snapshot.pending[0]
         if (!win) return null
-        const playerId = win.participants[0]!
+        const playerId = defaultActivePlayerFor(snapshot)
+        if (!playerId) return null
         return yield* compareActions(game, snapshot, {
           windowId: win.windowId,
           perspectivePlayerId: playerId,
@@ -334,10 +412,10 @@ export const createInspectorSession = <S, Obs = S>(
 
     const runRolloutsFn: InspectorSession<S, Obs>["runRollouts"] = (opts) =>
       Effect.gen(function* () {
-        if (game.information?.hasHiddenState && !opts.privileged) {
+        if (requiresPrivacyGuard && !opts.privileged) {
           return yield* new MissingBeliefModelError({
             gameId: game.id,
-            message: `Game "${game.id}" has hidden information; use runBeliefRollouts with a BeliefSampler or pass privileged: true explicitly.`
+            message: `Game "${game.id}" has hidden or private information; use runBeliefRollouts with a BeliefSampler or pass privileged: true explicitly.`
           })
         }
         const snapshot = yield* session.getSnapshot()
@@ -376,6 +454,8 @@ export const createInspectorSession = <S, Obs = S>(
       sanitizeError,
       queryChoices,
       submit,
+      triggerDeadline: triggerDeadlineFn,
+      withdraw: withdrawFn,
       exportSnapshot: () => session.exportSnapshot(),
       restoreSnapshot: (serialized) => session.restoreSnapshot(serialized),
       getReplayLog: () => session.getReplayLog(),

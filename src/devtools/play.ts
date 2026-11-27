@@ -10,7 +10,9 @@ import {
   LoveLetterGame,
   loveLetterHeuristicPolicy
 } from "../examples/love-letter.js"
+import { ModernArtGame } from "../examples/modern-art.js"
 import { TicTacToeGame } from "../examples/tic-tac-toe.js"
+import { WonderDraftGame } from "../examples/wonder-draft.js"
 import { runInteractiveCli } from "./cli.js"
 
 const gameName = argv[2] ?? "tic-tac-toe"
@@ -32,7 +34,13 @@ if (gameName === "tic-tac-toe" || gameName === "ttt") {
     observingPolicy: loveLetterHeuristicPolicy,
     evaluate: evaluateLoveLetterUtility
   })
+} else if (gameName === "modern-art" || gameName === "ma") {
+  await runInteractiveCli(ModernArtGame, { seed })
+} else if (gameName === "wonder-draft" || gameName === "wd") {
+  await runInteractiveCli(WonderDraftGame, { seed })
 } else {
-  console.error(`Unknown game "${gameName}". Available: tic-tac-toe, cant-stop, love-letter`)
+  console.error(
+    `Unknown game "${gameName}". Available: tic-tac-toe, cant-stop, love-letter, modern-art, wonder-draft`
+  )
   exit(1)
 }
