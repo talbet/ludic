@@ -10,6 +10,7 @@ import {
   advance,
   legalActionsForPlayer,
   submitCommand,
+  triggerDeadline,
   type LegalActionGroup
 } from "../core/kernel.js"
 import type {
@@ -101,13 +102,42 @@ export const projectEventForViewer = <S, Obs>(
 export const projectEventsForViewer = <S, Obs>(
   game: GameDefinition<S, Obs>,
   events: readonly GameEvent[],
-  viewer: Viewer
+  viewer: Viewer,
+  offsets?: { readonly seqOffset?: number; readonly logicalTimeOffset?: number }
 ): readonly GameEvent[] => {
   const out: GameEvent[] = []
+  if (viewer._tag === "Privileged") {
+    for (const ev of events) {
+      const projected = projectEventForViewer(game, ev, viewer)
+      if (projected !== null) {
+        out.push(projected)
+      }
+    }
+    return out
+  }
+
+  // Normalize event IDs, sequences, and logical timestamps for non-privileged viewers
+  // so omitted hidden/private events leave no observable gaps.
+  let nextSeq = offsets?.seqOffset ?? 0
+  let nextLogicalTime = offsets?.logicalTimeOffset ?? 0
+  const logicalTimeMap = new Map<number, number>()
+
   for (const ev of events) {
     const projected = projectEventForViewer(game, ev, viewer)
     if (projected !== null) {
-      out.push(projected)
+      nextSeq += 1
+      let mappedTime = logicalTimeMap.get(projected.logicalTime)
+      if (mappedTime === undefined) {
+        nextLogicalTime += 1
+        mappedTime = nextLogicalTime
+        logicalTimeMap.set(projected.logicalTime, mappedTime)
+      }
+      out.push({
+        ...projected,
+        id: `evt-${nextSeq}`,
+        seq: nextSeq,
+        logicalTime: mappedTime
+      })
     }
   }
   return out
@@ -204,6 +234,22 @@ export const sanitizeErrorForViewer = <S, Obs>(
       ReplayMismatchError: () => ({
         code: "ReplayMismatchError",
         message: "Replay mismatch"
+      }),
+      SubmissionLockedError: () => ({
+        code: "SubmissionLockedError",
+        message: "Your submission for this decision window is already locked"
+      }),
+      WithdrawalNotAllowedError: () => ({
+        code: "WithdrawalNotAllowedError",
+        message: "Withdrawal is not allowed for this decision window"
+      }),
+      DeadlineNotConfiguredError: () => ({
+        code: "DeadlineNotConfiguredError",
+        message: "This decision window does not have a deadline"
+      }),
+      DeadlineNotReachedError: () => ({
+        code: "DeadlineNotReachedError",
+        message: "Deadline has not yet been reached"
       })
     })
   )
@@ -258,6 +304,82 @@ const formatObservationFallback = <S, Obs>(
   return JSON.stringify(observation, null, 2)
 }
 
+const projectWindowForViewer = (
+  window: DecisionWindow,
+  viewer: Viewer
+): DecisionWindow => {
+  if (viewer._tag === "Privileged") return window
+
+  const {
+    publicOpenedAtRevision,
+    publicLogicalTime,
+    ...cleanWindow
+  } = window
+  const projectedOpenedAt = publicOpenedAtRevision ?? window.openedAtRevision
+  const projectedLogicalTime = publicLogicalTime ?? window.logicalTime
+
+  if (window.visibility !== "private") {
+    const projectedSubs = window.submissions
+      ? Object.fromEntries(
+          Object.entries(window.submissions).map(([pid, sub]) => {
+            const { publicSubmittedAtRevision, ...cleanSub } = sub
+            return [
+              pid,
+              {
+                ...cleanSub,
+                submittedAtRevision: publicSubmittedAtRevision ?? sub.submittedAtRevision
+              }
+            ]
+          })
+        )
+      : undefined
+    return {
+      ...cleanWindow,
+      openedAtRevision: projectedOpenedAt,
+      logicalTime: projectedLogicalTime,
+      ...(projectedSubs !== undefined ? { submissions: projectedSubs } : {})
+    }
+  }
+
+  // Strip nextSubmissionOrder and project clocks to captured viewer-safe timestamps
+  const { nextSubmissionOrder: _omittedOrder, ...withoutOrder } = cleanWindow
+  const baseWindow: DecisionWindow = {
+    ...withoutOrder,
+    openedAtRevision: projectedOpenedAt,
+    logicalTime: projectedLogicalTime
+  }
+
+  if (!window.submissions) return baseWindow
+
+  if (viewer._tag === "Public") {
+    return {
+      ...baseWindow,
+      submissions: {}
+    }
+  }
+
+  // Player viewer: keep only their own private submission with viewer-safe order & revision
+  const ownRaw = Object.hasOwn(window.submissions, viewer.playerId)
+    ? window.submissions[viewer.playerId]!
+    : null
+  const own = ownRaw
+    ? (() => {
+        const { publicSubmittedAtRevision: _omittedSubRev, ...cleanOwn } = ownRaw
+        return {
+          [viewer.playerId]: {
+            ...cleanOwn,
+            order: 1,
+            submittedAtRevision: projectedOpenedAt
+          }
+        }
+      })()
+    : {}
+  return {
+    ...baseWindow,
+    submissions: own
+  }
+}
+
 export const observeSnapshot = <S, Obs>(
   game: GameDefinition<S, Obs>,
   snapshot: Snapshot<S>,
@@ -268,18 +390,33 @@ export const observeSnapshot = <S, Obs>(
     ? game.information.observeWorld(snapshot.world, viewer)
     : (snapshot.world as unknown as Obs)
 
+  const privateSteps = snapshot.privateSteps ?? 0
+  const publicRevision = Math.max(0, snapshot.revision - privateSteps)
+  const publicLogicalTime = Math.max(0, snapshot.logicalTime - privateSteps)
+
   const pendingWindows = Match.value(viewer).pipe(
     Match.tagsExhaustive({
       Privileged: () => snapshot.pending,
-      Player: (v) => snapshot.pending.filter((w) => w.participants.includes(v.playerId)),
-      Public: () => snapshot.pending
+      Player: (v) =>
+        snapshot.pending
+          .filter((w) => w.participants.includes(v.playerId))
+          .map((w) => projectWindowForViewer(w, v)),
+      Public: () =>
+        snapshot.pending.map((w) => projectWindowForViewer(w, viewer))
     })
   )
 
   const legalActions = Match.value(viewer).pipe(
     Match.tagsExhaustive({
       Privileged: () => {
-        const active = snapshot.pending[0]?.participants[0]
+        const win = snapshot.pending[0]
+        if (!win) return []
+        const subs = win.submissions ?? {}
+        const active =
+          win.mode === "simultaneous"
+            ? win.participants.find((p) => !Object.hasOwn(subs, p)) ??
+              win.participants[0]
+            : win.participants[0]
         return active ? legalActionsForPlayer(game, snapshot, active) : []
       },
       Player: (v) => legalActionsForPlayer(game, snapshot, v.playerId),
@@ -300,8 +437,8 @@ export const observeSnapshot = <S, Obs>(
     gameVersion: snapshot.gameVersion,
     viewer,
     status: snapshot.status,
-    revision: snapshot.revision,
-    logicalTime: snapshot.logicalTime,
+    revision: viewer._tag === "Privileged" ? snapshot.revision : publicRevision,
+    logicalTime: viewer._tag === "Privileged" ? snapshot.logicalTime : publicLogicalTime,
     observation,
     formattedObservation: formatObservationFallback(game, snapshot, observation, viewer),
     pendingWindows,
@@ -320,7 +457,7 @@ export interface ObservingAgentPolicy<Obs> {
   readonly choose: (context: {
     readonly observation: PlayerObservation<Obs>
     readonly prng: PrngState
-  }) => { readonly choice: PolicyChoice; readonly nextPrng: PrngState }
+  }) => { readonly choice: PolicyChoice | null; readonly nextPrng: PrngState }
 }
 
 export const observingRandomPolicy = <Obs>(): ObservingAgentPolicy<Obs> => ({
@@ -328,7 +465,7 @@ export const observingRandomPolicy = <Obs>(): ObservingAgentPolicy<Obs> => ({
   choose: ({ observation, prng }) => {
     const flat = flattenLegalChoices(observation.legalActions)
     if (flat.length === 0) {
-      throw new Error("No legal actions available in observation for observingRandomPolicy")
+      return { choice: null, nextPrng: prng }
     }
     const { value, nextState } = nextIntInRange(prng, 0, flat.length - 1)
     return {
@@ -546,30 +683,81 @@ const playObservationRollout = <S, Obs>(
     while (current.status === "waiting" && decisions < options.maxDecisions) {
       const win = current.pending[0]
       if (!win) break
-      const playerId = win.participants[0]!
-      const actingViewer = ViewerConstructors.player(playerId)
-      const projectedSim = projectEventsForViewer(game, simulatedEvents, actingViewer)
-      const baseObs = observeSnapshot(game, current, actingViewer)
-      const visibleHistory =
-        options.originViewer._tag === "Player" &&
-        options.originViewer.playerId === playerId
+
+      // Consult each eligible unsubmitted participant's policy (even if payload discovery is empty)
+      const subs = win.submissions ?? {}
+      const candidatePlayers =
+        win.mode === "simultaneous"
+          ? win.participants.filter((p) => !Object.hasOwn(subs, p))
+          : win.participants
+
+      let pickedAction: { readonly playerId: string; readonly choice: PolicyChoice } | null = null
+      for (const pid of candidatePlayers) {
+        const actingViewer = ViewerConstructors.player(pid)
+        const isOriginPlayer =
+          options.originViewer._tag === "Player" &&
+          options.originViewer.playerId === pid
+        const seqOffset = isOriginPlayer
+          ? options.originEvents.reduce((max, ev) => Math.max(max, ev.seq), 0)
+          : 0
+        const logicalTimeOffset = isOriginPlayer
+          ? options.originEvents.reduce((max, ev) => Math.max(max, ev.logicalTime), 0)
+          : 0
+        const projectedSim = projectEventsForViewer(game, simulatedEvents, actingViewer, {
+          seqOffset,
+          logicalTimeOffset
+        })
+        const baseObs = observeSnapshot(game, current, actingViewer)
+        const visibleHistory = isOriginPlayer
           ? [...options.originEvents, ...projectedSim]
           : projectedSim
-      const obs: PlayerObservation<Obs> = {
-        ...baseObs,
-        events: visibleHistory
+        const obs: PlayerObservation<Obs> = {
+          ...baseObs,
+          events: visibleHistory
+        }
+        const policy = Object.hasOwn(options.policiesByPlayer, pid)
+          ? options.policiesByPlayer[pid]!
+          : options.defaultPolicy
+        const picked = policy.choose({ observation: obs, prng: policyPrng })
+        policyPrng = picked.nextPrng
+        if (picked.choice !== null) {
+          pickedAction = { playerId: pid, choice: picked.choice }
+          break
+        }
       }
-      const policy = options.policiesByPlayer[playerId] ?? options.defaultPolicy
-      const picked = policy.choose({ observation: obs, prng: policyPrng })
-      policyPrng = picked.nextPrng
+
+      if (pickedAction === null) {
+        // All eligible participants' policies declined (e.g. DeadlineOnly or affordable Dutch tick)
+        if (win.deadlineAtMs !== undefined && win.deadlineAtMs !== null) {
+          decisions++
+          const dlStep = yield* triggerDeadline(
+            game,
+            current,
+            {
+              id: `bsim-dl-${decisions}-${current.revision}`,
+              windowId: win.windowId,
+              observedAtMs: win.deadlineAtMs
+            },
+            {
+              ...(options.stepBudget !== undefined ? { budget: options.stepBudget } : {})
+            }
+          )
+          current = dlStep.snapshot
+          simulatedEvents.push(...dlStep.events)
+          continue
+        }
+        break
+      }
+
+      const playerId = pickedAction.playerId
       decisions++
 
       const cmd: Command = {
         id: `bsim-${decisions}-${current.revision}`,
-        windowId: picked.choice.windowId,
+        windowId: pickedAction.choice.windowId,
         playerId,
-        actionId: picked.choice.actionId,
-        payload: picked.choice.payload
+        actionId: pickedAction.choice.actionId,
+        payload: pickedAction.choice.payload
       }
 
       const step = yield* submitCommand(game, current, cmd, {

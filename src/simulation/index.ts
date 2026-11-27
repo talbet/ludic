@@ -7,6 +7,7 @@ import {
   legalActionsForPlayer,
   serializeSnapshot,
   submitCommand,
+  triggerDeadline,
   type LegalActionGroup
 } from "../core/kernel.js"
 import type { Command, Json, Snapshot } from "../core/types.js"
@@ -37,7 +38,7 @@ export interface AgentPolicy<S> {
     readonly playerId: string
     readonly legalActions: readonly LegalActionGroup[]
     readonly prng: PrngState
-  }) => { readonly choice: PolicyChoice; readonly nextPrng: PrngState }
+  }) => { readonly choice: PolicyChoice | null; readonly nextPrng: PrngState }
 }
 
 export const flattenLegalChoices = (
@@ -61,7 +62,7 @@ export const randomPolicy = <S>(): AgentPolicy<S> => ({
   choose: ({ legalActions, prng }) => {
     const flat = flattenLegalChoices(legalActions)
     if (flat.length === 0) {
-      throw new Error("No legal actions available for randomPolicy")
+      return { choice: null, nextPrng: prng }
     }
     const { value, nextState } = nextIntInRange(prng, 0, flat.length - 1)
     return {
@@ -76,7 +77,7 @@ export const firstLegalPolicy = <S>(): AgentPolicy<S> => ({
   choose: ({ legalActions, prng }) => {
     const flat = flattenLegalChoices(legalActions)
     if (flat.length === 0) {
-      throw new Error("No legal actions available for firstLegalPolicy")
+      return { choice: null, nextPrng: prng }
     }
     return {
       choice: flat[0]!,
@@ -286,25 +287,64 @@ const playSingleRollout = <S>(
     while (current.status === "waiting" && decisions < options.maxDecisions) {
       const window = current.pending[0]
       if (!window) break
-      const playerId = window.participants[0]!
-      const legal = legalActionsForPlayer(game, current, playerId)
-      const policy = options.policiesByPlayer[playerId] ?? options.defaultPolicy
-      const picked = policy.choose({
-        game,
-        snapshot: current,
-        playerId,
-        legalActions: legal,
-        prng: policyPrng
-      })
-      policyPrng = picked.nextPrng
+
+      // Consult each eligible unsubmitted participant's policy (even if payload discovery is empty)
+      const subs = window.submissions ?? {}
+      const candidatePlayers =
+        window.mode === "simultaneous"
+          ? window.participants.filter((p) => !Object.hasOwn(subs, p))
+          : window.participants
+
+      let pickedAction: { readonly playerId: string; readonly choice: PolicyChoice } | null = null
+      for (const pid of candidatePlayers) {
+        const legal = legalActionsForPlayer(game, current, pid)
+        const policy = Object.hasOwn(options.policiesByPlayer, pid)
+          ? options.policiesByPlayer[pid]!
+          : options.defaultPolicy
+        const picked = policy.choose({
+          game,
+          snapshot: current,
+          playerId: pid,
+          legalActions: legal,
+          prng: policyPrng
+        })
+        policyPrng = picked.nextPrng
+        if (picked.choice !== null) {
+          pickedAction = { playerId: pid, choice: picked.choice }
+          break
+        }
+      }
+
+      if (pickedAction === null) {
+        if (window.deadlineAtMs !== undefined && window.deadlineAtMs !== null) {
+          decisions++
+          const dlStep = yield* triggerDeadline(
+            game,
+            current,
+            {
+              id: `sim-dl-${decisions}-${current.revision}`,
+              windowId: window.windowId,
+              observedAtMs: window.deadlineAtMs
+            },
+            {
+              ...(options.stepBudget !== undefined ? { budget: options.stepBudget } : {})
+            }
+          )
+          current = dlStep.snapshot
+          continue
+        }
+        break
+      }
+
+      const playerId = pickedAction.playerId
       decisions++
 
       const cmd: Command = {
         id: `sim-${decisions}-${current.revision}`,
-        windowId: picked.choice.windowId,
+        windowId: pickedAction.choice.windowId,
         playerId,
-        actionId: picked.choice.actionId,
-        payload: picked.choice.payload
+        actionId: pickedAction.choice.actionId,
+        payload: pickedAction.choice.payload
       }
 
       const step = yield* submitCommand(game, current, cmd, {
