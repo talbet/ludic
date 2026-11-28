@@ -5,6 +5,15 @@ import {
   type AnyActionSpec
 } from "../actions/index.js"
 import {
+  buildDependencyGraph,
+  formatDependencyGraphText,
+  type EventHandler,
+  type MechanicDependencyGraph,
+  type MechanicProducerSpec,
+  type ReplacementRule,
+  type TriggerRule
+} from "../events/index.js"
+import {
   compileFlow,
   formatFlowProgram,
   type FlowNode,
@@ -14,7 +23,8 @@ import {
   describeDistribution,
   type AnyDistribution,
   type Distribution,
-  type DistributionManifest
+  type DistributionManifest,
+  type PrngState
 } from "../probability/index.js"
 import { InvalidFlowProgramError, type GameError } from "./errors.js"
 import type {
@@ -24,6 +34,8 @@ import type {
   Json,
   RevisionPolicy,
   RuleSource,
+  Snapshot,
+  SnapshotStatus,
   Viewer,
   WindowMode,
   WindowVisibility
@@ -36,6 +48,11 @@ export interface PredicateSpec<S> {
   readonly evaluate: (world: S) => boolean
 }
 
+export type TransitionApplyOutput<S> = {
+  readonly world: S
+  readonly events?: readonly DomainEventInput[]
+}
+
 export interface TransitionSpec<S> {
   readonly id: string
   readonly description: string
@@ -43,7 +60,66 @@ export interface TransitionSpec<S> {
   readonly apply: (
     world: S,
     args: Json
-  ) => { readonly world: S; readonly events?: readonly DomainEventInput[] }
+  ) =>
+    | TransitionApplyOutput<S>
+    | Effect.Effect<TransitionApplyOutput<S>, GameError>
+}
+
+export interface NestedSimulationPolicy<ChildS> {
+  readonly name: string
+  readonly choose: (context: {
+    readonly game: GameDefinition<ChildS, any>
+    readonly snapshot: Snapshot<ChildS>
+    readonly playerId: string
+    readonly legalActions: readonly {
+      readonly windowId: string
+      readonly actionId: string
+      readonly description: string
+      readonly payloads: readonly { readonly payload: Json; readonly label: string }[]
+      readonly truncated: boolean
+    }[]
+    readonly prng: PrngState
+  }) => {
+    readonly choice: {
+      readonly windowId: string
+      readonly actionId: string
+      readonly payload: Json
+    } | null
+    readonly nextPrng: PrngState
+  }
+}
+
+export interface SimulationSpec<ParentS, ChildS = any, Result = any> {
+  readonly id: string
+  readonly description: string
+  readonly source?: RuleSource
+  readonly childGame: GameDefinition<ChildS, any>
+  readonly createChildWorld: (parentWorld: ParentS) => ChildS
+  readonly extractResult: (
+    childSnapshot: Snapshot<ChildS>,
+    childEvents: readonly GameEvent[]
+  ) => Result
+  readonly applyResult: (
+    parentWorld: ParentS,
+    result: Result,
+    meta: {
+      readonly childStatus: SnapshotStatus
+      readonly childEventCount: number
+      readonly childEvents: readonly GameEvent[]
+    }
+  ) => TransitionApplyOutput<ParentS>
+  readonly stepBudget?: number
+  readonly maxDecisions?: number
+  readonly policy?: NestedSimulationPolicy<ChildS>
+  /** When true, appends child events (prefixed `sim:<id>:<type>`) to parent event trace. Default: false. */
+  readonly includeChildTrace?: boolean
+  /**
+   * Visibility policy for appended raw child trace events when `includeChildTrace` is true.
+   * - `"privileged"` (default): raw child trace events are always restricted to Privileged viewers.
+   * - `"inherit"`: preserves each child event's visibility ONLY when the child game has no hidden state,
+   *   no custom `projectEvent`, no private decisions, and emitted no non-public events.
+   */
+  readonly childTraceVisibility?: "privileged" | "inherit"
 }
 
 export type CompletionPolicy =
@@ -154,6 +230,11 @@ export interface GameDefinitionInput<S, Obs = S> {
   readonly transitions?: readonly TransitionSpec<S>[]
   readonly distributions?: readonly AnyDistribution[]
   readonly chanceHandlers?: readonly ChanceHandlerSpec<S, any>[]
+  readonly simulations?: readonly SimulationSpec<S, any, any>[]
+  readonly producers?: readonly MechanicProducerSpec[]
+  readonly eventHandlers?: readonly EventHandler<S>[]
+  readonly replacements?: readonly ReplacementRule<S>[]
+  readonly triggers?: readonly TriggerRule<S>[]
   readonly information?: InformationPolicy<S, Obs>
   readonly formatWorld?: (world: S) => string
   readonly getOutcome?: (world: S) => {
@@ -177,6 +258,11 @@ export interface GameDefinition<S, Obs = S> {
   readonly transitions: Readonly<Record<string, TransitionSpec<S>>>
   readonly distributions: Readonly<Record<string, AnyDistribution>>
   readonly chanceHandlers: Readonly<Record<string, ChanceHandlerSpec<S, any>>>
+  readonly simulations: Readonly<Record<string, SimulationSpec<S, any, any>>>
+  readonly producers: readonly MechanicProducerSpec[]
+  readonly eventHandlers: readonly EventHandler<S>[]
+  readonly replacements: readonly ReplacementRule<S>[]
+  readonly triggers: readonly TriggerRule<S>[]
   readonly information?: InformationPolicy<S, Obs>
   readonly formatWorld?: (world: S) => string
   readonly getOutcome?: GameDefinitionInput<S, Obs>["getOutcome"]
@@ -230,6 +316,12 @@ export const defineGame = <S, Obs = S>(
     const transitions = yield* indexById("transition", input.transitions)
     const distributions = yield* indexById("distribution", input.distributions)
     const chanceHandlers = yield* indexById("chanceHandler", input.chanceHandlers)
+    const simulations = yield* indexById("simulation", input.simulations)
+    // Validate unique IDs for declared triggers, replacements, event handlers, and producers
+    yield* indexById("producer", input.producers)
+    yield* indexById("eventHandler", input.eventHandlers)
+    yield* indexById("replacement", input.replacements)
+    yield* indexById("trigger", input.triggers)
 
     // Cross-validate every decision's action references and collective policies
     for (const dec of Object.values(decisions)) {
@@ -318,6 +410,13 @@ export const defineGame = <S, Obs = S>(
             })
           }
           break
+        case "Simulate":
+          if (!Object.hasOwn(simulations, instr.simulationId)) {
+            return yield* new InvalidFlowProgramError({
+              message: `Instruction "${instr.id}" references unknown simulation "${instr.simulationId}"`
+            })
+          }
+          break
         case "Chance":
           if (!Object.hasOwn(distributions, instr.distributionId)) {
             return yield* new InvalidFlowProgramError({
@@ -350,6 +449,11 @@ export const defineGame = <S, Obs = S>(
       transitions,
       distributions,
       chanceHandlers,
+      simulations,
+      producers: [...(input.producers ?? [])],
+      eventHandlers: [...(input.eventHandlers ?? [])],
+      replacements: [...(input.replacements ?? [])],
+      triggers: [...(input.triggers ?? [])],
       ...(input.information ? { information: input.information } : {}),
       ...(input.formatWorld ? { formatWorld: input.formatWorld } : {}),
       ...(input.getOutcome ? { getOutcome: input.getOutcome } : {})
@@ -361,7 +465,16 @@ export const defineGameSync = <S, Obs = S>(
 ): GameDefinition<S, Obs> => Effect.runSync(defineGame(input))
 
 export interface RuleReference {
-  readonly kind: "action" | "decision" | "predicate" | "transition" | "chanceHandler"
+  readonly kind:
+    | "action"
+    | "decision"
+    | "predicate"
+    | "transition"
+    | "chanceHandler"
+    | "simulation"
+    | "trigger"
+    | "replacement"
+    | "eventHandler"
   readonly id: string
   readonly description: string
   readonly source: RuleSource
@@ -393,7 +506,15 @@ export interface GameManifest {
     readonly description: string
     readonly source?: RuleSource
   }[]
+  readonly simulations: readonly {
+    readonly id: string
+    readonly description: string
+    readonly childGameId: string
+    readonly childGameVersion: string
+    readonly source?: RuleSource
+  }[]
   readonly distributions: readonly DistributionManifest[]
+  readonly dependencyGraph: MechanicDependencyGraph
   readonly rules: readonly RuleReference[]
 }
 
@@ -402,9 +523,9 @@ export const inspectGame = <S, Obs>(game: GameDefinition<S, Obs>): GameManifest 
 
   const collect = (
     kind: RuleReference["kind"],
-    record: Readonly<Record<string, { readonly id: string; readonly description: string; readonly source?: RuleSource }>>
+    items: readonly { readonly id: string; readonly description: string; readonly source?: RuleSource }[]
   ): void => {
-    for (const item of Object.values(record)) {
+    for (const item of items) {
       if (item.source) {
         rules.push({
           kind,
@@ -416,11 +537,22 @@ export const inspectGame = <S, Obs>(game: GameDefinition<S, Obs>): GameManifest 
     }
   }
 
-  collect("action", game.actions)
-  collect("decision", game.decisions)
-  collect("predicate", game.predicates)
-  collect("transition", game.transitions)
-  collect("chanceHandler", game.chanceHandlers)
+  collect("action", Object.values(game.actions))
+  collect("decision", Object.values(game.decisions))
+  collect("predicate", Object.values(game.predicates))
+  collect("transition", Object.values(game.transitions))
+  collect("chanceHandler", Object.values(game.chanceHandlers))
+  collect("simulation", Object.values(game.simulations))
+  collect("eventHandler", game.eventHandlers)
+  collect("replacement", game.replacements)
+  collect("trigger", game.triggers)
+
+  const dependencyGraph = buildDependencyGraph({
+    producers: game.producers,
+    handlers: game.eventHandlers,
+    replacements: game.replacements,
+    triggers: game.triggers
+  })
 
   return {
     id: game.id,
@@ -448,7 +580,15 @@ export const inspectGame = <S, Obs>(game: GameDefinition<S, Obs>): GameManifest 
       description: t.description,
       ...(t.source ? { source: t.source } : {})
     })),
+    simulations: Object.values(game.simulations).map((s) => ({
+      id: s.id,
+      description: s.description,
+      childGameId: s.childGame.id,
+      childGameVersion: s.childGame.version,
+      ...(s.source ? { source: s.source } : {})
+    })),
     distributions: Object.values(game.distributions).map(describeDistribution),
+    dependencyGraph,
     rules
   }
 }
@@ -484,6 +624,21 @@ export const projectGameSummary = <S, Obs>(game: GameDefinition<S, Obs>): string
           (d.exactSupportSize !== null ? ` [support=${d.exactSupportSize}]` : "")
       )
     )
+  }
+
+  if (manifest.simulations.length > 0) {
+    lines.push(
+      "",
+      "SIMULATIONS",
+      ...manifest.simulations.map(
+        (s) =>
+          `  - ${s.id} -> ${s.childGameId} v${s.childGameVersion}: ${s.description}`
+      )
+    )
+  }
+
+  if (manifest.dependencyGraph.nodes.length > 0) {
+    lines.push("", formatDependencyGraphText(manifest.dependencyGraph))
   }
 
   return lines.join("\n")

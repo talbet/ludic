@@ -39,6 +39,10 @@ export const InstructionSchema = Schema.Union([
     transitionId: Schema.String,
     args: Schema.Json
   }),
+  Schema.TaggedStruct("Simulate", {
+    id: Schema.String,
+    simulationId: Schema.String
+  }),
   Schema.TaggedStruct("Complete", {
     id: Schema.String
   })
@@ -92,6 +96,11 @@ export type FlowNode =
       readonly id: string
       readonly transitionId: string
       readonly args?: Json
+    }
+  | {
+      readonly _tag: "Simulate"
+      readonly id: string
+      readonly simulationId: string
     }
   | { readonly _tag: "Complete"; readonly id: string }
 
@@ -158,6 +167,10 @@ export const Flow = {
 
   transition(id: string, transitionId: string, args: Json = null): FlowNode {
     return { _tag: "Transition", id, transitionId, args }
+  },
+
+  simulate(id: string, simulationId: string): FlowNode {
+    return { _tag: "Simulate", id, simulationId }
   },
 
   complete(id: string): FlowNode {
@@ -271,6 +284,12 @@ export const compileFlow = (
               transitionId: n.transitionId,
               args: n.args ?? null
             }),
+          Simulate: (n) =>
+            register({
+              _tag: "Simulate",
+              id: n.id,
+              simulationId: n.simulationId
+            }),
           Complete: (n) =>
             register({
               _tag: "Complete",
@@ -346,6 +365,9 @@ export const formatFlowProgram = (program: FlowProgram): string => {
         },
         Transition: (i) => {
           lines.push(`${pad}TRANSITION ${i.id} -> ${i.transitionId}`)
+        },
+        Simulate: (i) => {
+          lines.push(`${pad}SIMULATE ${i.id} -> sim:${i.simulationId}`)
         },
         Complete: (i) => {
           lines.push(`${pad}COMPLETE ${i.id}`)

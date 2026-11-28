@@ -7,8 +7,17 @@ import {
   type DiscoveredPayload,
   type SelectionQueryResult
 } from "../actions/index.js"
-import { ChanceService, createPrngState } from "../probability/index.js"
-import type { GameDefinition, ResolvedSubmission } from "./definition.js"
+import {
+  ChanceService,
+  createPrngState,
+  Distribution,
+  forkPrng
+} from "../probability/index.js"
+import type {
+  GameDefinition,
+  ResolvedSubmission,
+  TransitionApplyOutput
+} from "./definition.js"
 import {
   ActionNotAllowedError,
   ActionNotFoundError,
@@ -19,6 +28,7 @@ import {
   GameAlreadyFinishedError,
   IllegalActionError,
   InvalidFlowProgramError,
+  NestedSimulationError,
   ReplayMismatchError,
   SnapshotDecodeError,
   SnapshotVersionMismatchError,
@@ -29,6 +39,7 @@ import {
   type GameError
 } from "./errors.js"
 import {
+  cloneStrictJson,
   DeadlineInputSchema,
   EventVisibility,
   makeSnapshotSchema,
@@ -48,60 +59,53 @@ import {
   type WithdrawInput
 } from "./types.js"
 
-export const cloneStrictJson = (
-  value: unknown,
-  seen: Set<object> = new Set()
-): Json => {
-  if (value === null) return null
-  switch (typeof value) {
-    case "boolean":
-    case "string":
-      return value
-    case "number":
-      if (!Number.isFinite(value)) {
-        throw new Error(`Non-finite number (${String(value)}) is not valid JSON`)
-      }
-      return value
-    case "object": {
-      if (seen.has(value)) {
-        throw new Error("Circular reference is not valid JSON")
-      }
-      seen.add(value)
-      try {
-        if (Array.isArray(value)) {
-          const out: Json[] = new Array(value.length)
-          for (let i = 0; i < value.length; i++) {
-            if (!(i in value)) {
-              throw new Error(`Sparse array hole at index ${i} is not valid JSON`)
-            }
-            out[i] = cloneStrictJson(value[i], seen)
-          }
-          return out
-        }
-        const proto = Object.getPrototypeOf(value)
-        if (proto !== Object.prototype && proto !== null) {
-          throw new Error("Non-plain object is not valid JSON")
-        }
-        const out: Record<string, Json> = {}
-        for (const key of Object.keys(value)) {
-          Object.defineProperty(out, key, {
-            value: cloneStrictJson((value as Record<string, unknown>)[key], seen),
-            writable: true,
-            enumerable: true,
-            configurable: true
-          })
-        }
-        return out
-      } finally {
-        seen.delete(value)
-      }
-    }
-    default:
-      throw new Error(`Value of type "${typeof value}" is not valid JSON`)
-  }
-}
+export { cloneStrictJson }
 
 export const DEFAULT_EXECUTION_BUDGET = 10_000
+const MAX_SIMULATION_DEPTH = 16
+
+interface ExecutionBudgetState {
+  remaining: number
+  readonly limit: number
+  readonly depth: number
+  readonly parent?: ExecutionBudgetState
+}
+
+const internalBudgetMap = new WeakMap<AdvanceOptions, ExecutionBudgetState>()
+
+const consumeSharedStep = (state: ExecutionBudgetState): boolean => {
+  let cur: ExecutionBudgetState | undefined = state
+  while (cur) {
+    if (!Number.isFinite(cur.remaining) || cur.remaining <= 0) return false
+    cur = cur.parent
+  }
+  cur = state
+  while (cur) {
+    cur.remaining -= 1
+    cur = cur.parent
+  }
+  return true
+}
+
+const exceededBudgetLimit = (state: ExecutionBudgetState): number => {
+  let cur: ExecutionBudgetState | undefined = state
+  while (cur) {
+    if (!Number.isFinite(cur.remaining) || cur.remaining <= 0) {
+      return Number.isSafeInteger(cur.limit) && cur.limit >= 0 ? cur.limit : 0
+    }
+    cur = cur.parent
+  }
+  return Number.isSafeInteger(state.limit) && state.limit >= 0 ? state.limit : 0
+}
+
+const isValidStepBudget = (value: number): boolean =>
+  Number.isSafeInteger(value) && value >= 0
+
+const cloneWorldViaCodec = <S>(game: GameDefinition<S, any>, world: S): S => {
+  const encoded = Schema.encodeSync(game.worldSchema)(world)
+  const clonedJson = cloneStrictJson(encoded)
+  return Schema.decodeUnknownSync(game.worldSchema)(clonedJson)
+}
 
 export interface InitOptions<S> {
   readonly seed?: number
@@ -150,10 +154,8 @@ export const createInitialSnapshot = <S>(
   Effect.try({
     try: () => {
       const world = options.initialWorld ?? game.initialWorld()
-      // Validate initial world round-trip through schema at creation boundary
-      const encodeWorld = Schema.encodeSync(game.worldSchema)
-      const decodeWorld = Schema.decodeUnknownSync(game.worldSchema)
-      const validatedWorld = decodeWorld(encodeWorld(world))
+      // Validate and deeply isolate initial world through schema + strict JSON clone
+      const validatedWorld = cloneWorldViaCodec(game, world)
 
       const randomState =
         options.initialRandomState ??
@@ -216,6 +218,22 @@ export const advance = <S>(
 
     const chanceService = yield* ChanceService
     const budget = options.budget ?? DEFAULT_EXECUTION_BUDGET
+    const existingBudget = internalBudgetMap.get(options)
+    if (!existingBudget && !isValidStepBudget(budget)) {
+      const topInstructionId =
+        initialSnapshot.frames[initialSnapshot.frames.length - 1]?.instructionId ??
+        "unknown"
+      return yield* new ExecutionBudgetExceededError({
+        limit: 0,
+        instructionId: topInstructionId
+      })
+    }
+    const budgetState: ExecutionBudgetState =
+      existingBudget ?? {
+        remaining: budget,
+        limit: budget,
+        depth: 0
+      }
 
     let snapshot: Snapshot<S> = { ...initialSnapshot, status: "running" }
     const events: GameEvent[] = []
@@ -234,8 +252,7 @@ export const advance = <S>(
       snapshot = { ...snapshot, nextEventSeq: nextSeq }
     }
 
-    let steps = 0
-    while (steps < budget) {
+    while (true) {
       if (snapshot.frames.length === 0) {
         const nextLogicalTime = snapshot.logicalTime + 1
         snapshot = {
@@ -256,7 +273,12 @@ export const advance = <S>(
         })
       }
 
-      steps++
+      if (!consumeSharedStep(budgetState)) {
+        return yield* new ExecutionBudgetExceededError({
+          limit: exceededBudgetLimit(budgetState),
+          instructionId: topFrame.instructionId
+        })
+      }
 
       const outcome = yield* Match.value(instr).pipe(
         Match.tagsExhaustive({
@@ -385,7 +407,10 @@ export const advance = <S>(
                   message: `Missing transition "${transInstr.transitionId}"`
                 })
               }
-              const result = trans.apply(snapshot.world, transInstr.args)
+              const rawResult = trans.apply(snapshot.world, transInstr.args)
+              const result = Effect.isEffect(rawResult)
+                ? yield* (rawResult as Effect.Effect<TransitionApplyOutput<S>, GameError>)
+                : rawResult
               const nextLogicalTime = snapshot.logicalTime + 1
               snapshot = {
                 ...snapshot,
@@ -400,6 +425,274 @@ export const advance = <S>(
                 ...(e.source ? {} : trans.source ? { source: trans.source } : {})
               }))
               pushEvents(mappedEvents, nextLogicalTime)
+              return "continue" as const
+            }),
+
+          Simulate: (simInstr) =>
+            Effect.gen(function* () {
+              const simSpec = game.simulations[simInstr.simulationId]
+              if (!simSpec) {
+                return yield* new InvalidFlowProgramError({
+                  message: `Missing simulation "${simInstr.simulationId}"`
+                })
+              }
+
+              if (budgetState.depth >= MAX_SIMULATION_DEPTH) {
+                return yield* new NestedSimulationError({
+                  simulationId: simSpec.id,
+                  message: `Nested simulation "${simSpec.id}" exceeded maximum nesting depth (${MAX_SIMULATION_DEPTH})`
+                })
+              }
+
+              // Derive a deterministic, replay-recorded seed from parent ChanceService
+              const seedDist = Distribution.uniformInt(
+                `${simInstr.id}:seed`,
+                1,
+                2_147_483_647,
+                `Deterministic seed for nested simulation "${simSpec.id}"`
+              )
+              const sampledSeed = yield* chanceService.sample(
+                seedDist,
+                snapshot.randomState,
+                `${simInstr.id}:seed`
+              )
+              chanceRecords.push(sampledSeed.record)
+
+              const childSeed = sampledSeed.outcome
+              // Deep-clone parent world through its schema codec before createChildWorld so child failure can never mutate parent state
+              const isolatedParentWorld = yield* Effect.try({
+                try: () => cloneWorldViaCodec(game, snapshot.world),
+                catch: (error) =>
+                  new NestedSimulationError({
+                    simulationId: simSpec.id,
+                    message: `Failed to isolate parent world for nested simulation "${simSpec.id}": ${String(error)}`
+                  })
+              })
+              const childInitialWorld = simSpec.createChildWorld(isolatedParentWorld)
+              const childLimit = simSpec.stepBudget ?? DEFAULT_EXECUTION_BUDGET
+              if (!isValidStepBudget(childLimit)) {
+                return yield* new ExecutionBudgetExceededError({
+                  limit: 0,
+                  instructionId: simInstr.id
+                })
+              }
+              const childMaxDecisions = simSpec.maxDecisions ?? 200
+              const childBudgetState: ExecutionBudgetState = {
+                remaining: childLimit,
+                limit: childLimit,
+                depth: budgetState.depth + 1,
+                parent: budgetState
+              }
+              const childAdvanceOptions: AdvanceOptions = { budget: childLimit }
+              internalBudgetMap.set(childAdvanceOptions, childBudgetState)
+
+              // Execute nested game in total isolation using seeded ChanceService & shared step budget
+              const childOutcome = yield* Effect.gen(function* () {
+                const rawChildInit = yield* createInitialSnapshot(simSpec.childGame, {
+                  seed: childSeed,
+                  initialWorld: childInitialWorld
+                })
+                const initRes = yield* advance(
+                  simSpec.childGame,
+                  rawChildInit,
+                  childAdvanceOptions
+                )
+                let childSnap = initRes.snapshot
+                const childEvents: GameEvent[] = [...initRes.events]
+                let policyPrng = forkPrng(createPrngState(childSeed), 1)
+                let decisions = 0
+
+                while (childSnap.status === "waiting" && decisions < childMaxDecisions) {
+                  const win = childSnap.pending[0]
+                  if (!win) break
+
+                  if (!simSpec.policy) {
+                    return yield* new NestedSimulationError({
+                      simulationId: simSpec.id,
+                      message: `Nested simulation "${simSpec.id}" paused at decision "${win.specId}" but no policy was configured`
+                    })
+                  }
+
+                  const subs = win.submissions ?? {}
+                  const candidatePlayers =
+                    win.mode === "simultaneous"
+                      ? win.participants.filter((p) => !Object.hasOwn(subs, p))
+                      : win.participants
+
+                  let pickedAction: {
+                    readonly playerId: string
+                    readonly choice: {
+                      readonly windowId: string
+                      readonly actionId: string
+                      readonly payload: Json
+                    }
+                  } | null = null
+
+                  for (const pid of candidatePlayers) {
+                    const legal = legalActionsForPlayer(simSpec.childGame, childSnap, pid)
+                    const picked = simSpec.policy.choose({
+                      game: simSpec.childGame,
+                      snapshot: childSnap,
+                      playerId: pid,
+                      legalActions: legal,
+                      prng: policyPrng
+                    })
+                    policyPrng = picked.nextPrng
+                    if (picked.choice !== null) {
+                      pickedAction = { playerId: pid, choice: picked.choice }
+                      break
+                    }
+                  }
+
+                  if (pickedAction === null) {
+                    if (win.deadlineAtMs !== undefined && win.deadlineAtMs !== null) {
+                      decisions += 1
+                      const dlRes = yield* triggerDeadline(
+                        simSpec.childGame,
+                        childSnap,
+                        {
+                          id: `nsim-dl-${decisions}-${childSnap.revision}`,
+                          windowId: win.windowId,
+                          observedAtMs: win.deadlineAtMs
+                        },
+                        childAdvanceOptions
+                      )
+                      childSnap = dlRes.snapshot
+                      childEvents.push(...dlRes.events)
+                      continue
+                    }
+                    return yield* new NestedSimulationError({
+                      simulationId: simSpec.id,
+                      message: `Nested simulation "${simSpec.id}" stalled: policy declined all choices at decision "${win.specId}" with no deadline`
+                    })
+                  }
+
+                  decisions += 1
+                  const stepRes = yield* submitCommand(
+                    simSpec.childGame,
+                    childSnap,
+                    {
+                      id: `nsim-${decisions}-${childSnap.revision}`,
+                      windowId: pickedAction.choice.windowId,
+                      playerId: pickedAction.playerId,
+                      actionId: pickedAction.choice.actionId,
+                      payload: pickedAction.choice.payload
+                    },
+                    childAdvanceOptions
+                  )
+                  childSnap = stepRes.snapshot
+                  childEvents.push(...stepRes.events)
+                }
+
+                if (childSnap.status !== "finished") {
+                  return yield* new NestedSimulationError({
+                    simulationId: simSpec.id,
+                    message: `Nested simulation "${simSpec.id}" did not finish within ${childMaxDecisions} decisions (status="${childSnap.status}")`
+                  })
+                }
+
+                return { snapshot: childSnap, events: childEvents }
+              }).pipe(
+                Effect.provide(ChanceService.seeded),
+                Effect.catch((err) => {
+                  if (
+                    err._tag === "NestedSimulationError" ||
+                    err._tag === "ExecutionBudgetExceededError" ||
+                    err._tag === "TriggerBudgetExceededError"
+                  ) {
+                    return Effect.fail(err)
+                  }
+                  return Effect.fail(
+                    new NestedSimulationError({
+                      simulationId: simSpec.id,
+                      message: `Nested simulation "${simSpec.id}" failed with ${err._tag}: ${err.message}`
+                    })
+                  )
+                })
+              )
+
+              const extracted = simSpec.extractResult(
+                childOutcome.snapshot,
+                childOutcome.events
+              )
+              const applied = simSpec.applyResult(snapshot.world, extracted, {
+                childStatus: childOutcome.snapshot.status,
+                childEventCount: childOutcome.events.length,
+                childEvents: childOutcome.events
+              })
+
+              const nextLogicalTime = snapshot.logicalTime + 1
+              snapshot = {
+                ...snapshot,
+                world: applied.world,
+                randomState: sampledSeed.record.nextRandomState,
+                frames: snapshot.frames.slice(0, -1),
+                revision: snapshot.revision + 1,
+                logicalTime: nextLogicalTime
+              }
+
+              // Keep public SimulationCompleted shape fixed (never leaking conditional child event counts).
+              // Raw child traces are restricted to Privileged viewers by default; explicit "inherit"
+              // checks static child privacy policy and still restricts individual non-public child events.
+              const childHasStaticPrivacy = Boolean(
+                simSpec.childGame.information?.hasHiddenState ||
+                  simSpec.childGame.information?.projectEvent ||
+                  Object.values(simSpec.childGame.decisions).some(
+                    (d) => d.visibility === "private"
+                  )
+              )
+              const allowInheritedTraceVisibility =
+                simSpec.childTraceVisibility === "inherit" && !childHasStaticPrivacy
+
+              const simCompletedEvent: DomainEventInput = {
+                type: "SimulationCompleted",
+                payload: {
+                  instructionId: simInstr.id,
+                  simulationId: simSpec.id,
+                  childGameId: simSpec.childGame.id,
+                  childGameVersion: simSpec.childGame.version,
+                  childStatus: childOutcome.snapshot.status
+                },
+                ruleId: simSpec.id,
+                ...(simSpec.source ? { source: simSpec.source } : {})
+              }
+
+              const childTraceEvents: DomainEventInput[] = simSpec.includeChildTrace
+                ? childOutcome.events.map((ce) => {
+                    const isPublicChildEvent =
+                      ce.visibility === undefined || ce.visibility._tag === "Public"
+                    const inheritedNonPublicVisibility =
+                      ce.visibility &&
+                      ce.visibility._tag !== "Public" &&
+                      ce.visibility.redactedPayload !== undefined
+                        ? EventVisibility.privileged(ce.visibility.redactedPayload)
+                        : EventVisibility.privileged()
+                    return {
+                      type: `sim:${simSpec.id}:${ce.type}`,
+                      payload: ce.payload,
+                      ruleId: ce.ruleId ?? simSpec.id,
+                      ...(ce.source ? { source: ce.source } : {}),
+                      ...(allowInheritedTraceVisibility
+                        ? isPublicChildEvent
+                          ? ce.visibility
+                            ? { visibility: ce.visibility }
+                            : {}
+                          : { visibility: inheritedNonPublicVisibility }
+                        : { visibility: EventVisibility.privileged() })
+                    }
+                  })
+                : []
+
+              const parentEvents = (applied.events ?? []).map((e) => ({
+                ...e,
+                ...(e.ruleId ? {} : { ruleId: simSpec.id }),
+                ...(e.source ? {} : simSpec.source ? { source: simSpec.source } : {})
+              }))
+
+              pushEvents(
+                [...childTraceEvents, simCompletedEvent, ...parentEvents],
+                nextLogicalTime
+              )
               return "continue" as const
             }),
 
