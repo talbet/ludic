@@ -115,9 +115,20 @@ This plan translates [game-engine-manifesto-implementation.md](../game-engine-ma
 - Authoritative `triggerDeadline` rejects premature calls (`DeadlineNotReachedError`), fills missing choices per `timeoutPolicy`, prevents double resolution against concurrent late `submit` calls, and replays identically.
 - First-price, second-price, English ascending, Dutch descending race, tie-breaking, and simultaneous 5-round Wonder Draft games complete cleanly with exact replay and mid-window snapshot round-trip equivalence across Bun and Node.js.
 
-## Stage 5 — Automated Resolution, Triggers & Nested Simulation
-**Reference games:** RoboRally, Super Auto Pets-style battle
-- Deterministic event/trigger queue with priority, replacement, cancellation, snapshot semantics, cycle/budget guards, `Flow.simulate` nested games with typed outcome mapping, and mechanic dependency graphs.
+## Stage 5 — Automated Resolution, Triggers, Nested Simulation & Local API Docs (Implemented in this milestone)
+**Reference games:** RoboRally Factory Arena (`ludic/examples/roborally`), Critter Clash Auto Battler (`ludic/examples/auto-battler`)
+
+### Deliverables
+1. **Deterministic Event & Trigger Queue (`src/events/`)**:
+   - `resolveTriggerQueue` with `(virtualTime ASC, priority DESC, fifo/ruleId)` ordering, `Replacement` (`keep`, `cancel`, `replace`) with `maxReplacementDepth` guard, primary `EventHandler`s, reactive `TriggerRule`s, `"sequential"` and `"snapshot"` simultaneous semantics, and explicit `maxEvents` budget guards (`TriggerBudgetExceededError` or explicit `stalemate`).
+   - Static mechanic dependency graph (`buildDependencyGraph`, `formatDependencyGraphMermaid`, `formatDependencyGraphText`) indexing producers, handlers, replacements, and triggers into synergy hypotheses and potential cycles, exposed directly on `GameManifest` and `projectGameSummary`.
+2. **Nested Simulation (`Flow.simulate`, `SimulationSpec`)**:
+   - First-class `Flow.simulate(id, simulationId)` instruction running standalone `GameDefinition` child games in complete isolation with deterministic replay-recorded seed derivation, optional child policy execution, bounded steps/decisions (`NestedSimulationError`), and explicit `extractResult`/`applyResult` parent mapping.
+3. **Reference Games (`src/examples/roborally.ts`, `src/examples/auto-battler.ts`)**:
+   - RoboRally Factory Arena: secret simultaneous 3-register programming, priority execution, push chains, conveyors, gears, factory laser + `ShieldAbsorbReplacement`, pit hazards, and flag checkpoints (`bun run play:roborally`).
+   - Critter Clash Auto Battler: standalone `AutoBattlerCombatGame` (snapshot clashes, Melon Armor replacement, Cricket/Horse/SoulCollector/Hedgehog trigger chains) nested inside persistent shop/season `AutoBattlerGame` via `Flow.simulate` (`bun run play:auto-battler`).
+4. **Local Static API Documentation Site (`src/devtools/docs-site.ts`, `scripts/generate-docs.ts`)**:
+   - `bun run docs:generate` builds a zero-dependency, offline-openable, searchable HTML documentation site (`docs/site/index.html`) extracting TypeScript signatures/JSDoc from all compiled module declarations, live `inspectGame()` manifests & dependency graphs for all reference games, `api-manifest.json`, and rendered guides.
 
 ## Stage 6 — Complex Flow, Persistence & Multiplayer
 **Reference games:** Small fantasy skirmish, fantasy racing manager

@@ -1,13 +1,13 @@
-# Ludic Developer Guide (Stages 1–4)
+# Ludic Developer Guide (Stages 1–5)
 
 Ludic is an Effect-native (`effect` v4), headless, deterministic TypeScript framework for decision-driven games.
 
 ## Mental Model
 
-Every game is composed from five explicit, serializable primitives:
+Every game is composed from explicit, serializable primitives:
 
 1. **State (`world` + `Snapshot<S>`)** — Immutable, schema-validated JSON state including the active continuation stack (`frames`), open decision windows (`pending`), PRNG state (`randomState`), and monotonic `revision` / `logicalTime`.
-2. **Flow (`Flow.*`)** — Declarative control-flow tree (`sequence`, `branch`, `until`, `repeat`, `decision`, `chance`, `transition`, `complete`) compiled into a flat table of stable-ID instructions. Continuations are stored as JSON frames, never suspended JS generators or closures.
+2. **Flow (`Flow.*`)** — Declarative control-flow tree (`sequence`, `branch`, `until`, `repeat`, `decision`, `simultaneous`, `race`, `chance`, `transition`, `simulate`, `complete`) compiled into a flat table of stable-ID instructions. Continuations are stored as JSON frames, never suspended JS generators or closures.
 3. **Actions (`defineAction`)** — Inspectable player intents with Effect `Schema` parameter validation, automatic Draft 2020-12 JSON Schema export, optional progressive dependent `selections`, rulebook `source` traceability, preconditions (`validate`), and pure deterministic `apply`.
 4. **Chance (`Distribution.*` + `ChanceService`)** — Explicit probabilistic nodes backed by replaceable Effect `Layer`s:
    - `ChanceService.seeded` — Deterministic counter-based 32-bit SplitMix PRNG persisted in `Snapshot.randomState`.
@@ -17,6 +17,8 @@ Every game is composed from five explicit, serializable primitives:
 5. **Simulation & Inspection (`runRollouts`, `evaluateChanceBranches`, `compareActions`, `createInspectorSession`)** — Isolated rollout cloning from any snapshot, exact finite probability-branch evaluation, paired-sample candidate action comparison with 95% confidence intervals, and a zero-UI universal inspector protocol + interactive CLI.
 6. **Information Boundaries & Belief Sampling (`ludic/information`)** — Explicit `Viewer` (`Player`, `Public`, `Privileged`), `EventVisibility` log redaction, `sanitizeErrorForViewer`, observation-only `ObservingAgentPolicy`, and information-safe `BeliefSampler` rollouts (`runBeliefRollouts`, `compareActionsFromObservation`) that never read live hidden state.
 7. **Collective & Simultaneous Decisions (`ludic/decisions`, `Flow.simultaneous`, `Flow.race`)** — Multi-participant private barriers, `locked`/`editable`/`withdrawable` revision policies, quorum & deadline completion (`triggerDeadline`), composable `Auction` (first/second-price, English, Dutch) & `Conflict` helpers, and full replay of revisions, withdrawals, and deadlines.
+8. **Deterministic Triggers, Nested Simulations & Dependency Graphs (`ludic/events`, `Flow.simulate`)** — Priority-ordered deterministic event queues with `Replacement` (keep/cancel/replace), `"sequential"` or `"snapshot"` simultaneous trigger semantics, explicit `maxEvents`/`maxReplacementDepth` cycle guards (`TriggerBudgetExceededError` or explicit `stalemate`), isolated nested `Flow.simulate` sub-games with typed result mapping, and static `buildDependencyGraph` synergy/cycle inspection.
+9. **Local API Documentation Site (`bun run docs:generate`)** — Generates a browsable, offline, searchable static HTML API documentation site in `docs/site/index.html` directly from compiled TypeScript declarations, live `inspectGame()` manifests, dependency graphs, and developer guides.
 
 ## Defining a Game
 
@@ -84,6 +86,15 @@ bun run play:modern-art
 
 # Play Wonder Draft (7 Wonders-style simultaneous private card drafting)
 bun run play:wonder-draft
+
+# Play RoboRally Factory Arena (secret programming + deterministic trigger queue)
+bun run play:roborally
+
+# Play Critter Clash Auto Battler (shop preparation + nested Flow.simulate battles)
+bun run play:auto-battler
+
+# Generate the local searchable HTML API documentation site (docs/site/index.html)
+bun run docs:generate
 ```
 
 ## Reference Games
@@ -92,3 +103,4 @@ bun run play:wonder-draft
 - **Stage 2 — Can't Stop** (`ludic/examples/cant-stop`): Push-your-luck repeated decisions, explicit `4d6` `Chance` instruction (`1,296` exact outcomes), official dice-pairing and 3-runner cap rules, exact next-roll bust probability via `evaluateChanceBranches`, and paired Monte Carlo rollouts comparing `rollAgain` vs `stop`.
 - **Stage 3 — Love Letter** (`ludic/examples/love-letter`): Hidden deck & private hands, asymmetric Priest/Baron/King observations, redacted event logs, error sanitization, Countess & Handmaid rules, and zero-leakage belief-sampled rollouts via `loveLetterBeliefSampler`.
 - **Stage 4 — Modern Art & Wonder Draft** (`ludic/examples/modern-art`, `ludic/examples/wonder-draft`): Private simultaneous sealed bids (first/second-price), English ascending auctions, Dutch descending `race` auctions, editable/withdrawable submissions, authoritative deadlines, and simultaneous pass-and-draft card selection with hand rotation.
+- **Stage 5 — RoboRally & Critter Clash Auto Battler** (`ludic/examples/roborally`, `ludic/examples/auto-battler`): Secret simultaneous 3-register programming, deterministic trigger queue with push chains, conveyors, lasers, shield/Melon Armor replacements, snapshot-semantics combat clashes, standalone nested `Flow.simulate` battles, and static mechanic dependency graphs.

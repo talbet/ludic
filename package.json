@@ -25,6 +25,10 @@
       "types": "./dist/decisions/index.d.ts",
       "import": "./dist/decisions/index.js"
     },
+    "./events": {
+      "types": "./dist/events/index.d.ts",
+      "import": "./dist/events/index.js"
+    },
     "./probability": {
       "types": "./dist/probability/index.d.ts",
       "import": "./dist/probability/index.js"
@@ -64,6 +68,14 @@
     "./examples/wonder-draft": {
       "types": "./dist/examples/wonder-draft.d.ts",
       "import": "./dist/examples/wonder-draft.js"
+    },
+    "./examples/roborally": {
+      "types": "./dist/examples/roborally.d.ts",
+      "import": "./dist/examples/roborally.js"
+    },
+    "./examples/auto-battler": {
+      "types": "./dist/examples/auto-battler.d.ts",
+      "import": "./dist/examples/auto-battler.js"
     }
   },
   "scripts": {
@@ -72,11 +84,14 @@
     "test:bun": "bun test test",
     "test:node": "rm -rf dist-test && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js && rm -rf dist-test",
     "test": "bun run typecheck && bun run build && bun run test:bun && bun run test:node",
+    "docs:generate": "bun run build && bun run scripts/generate-docs.ts",
     "play:ttt": "bun run src/devtools/play.ts tic-tac-toe",
     "play:cant-stop": "bun run src/devtools/play.ts cant-stop",
     "play:love-letter": "bun run src/devtools/play.ts love-letter",
     "play:modern-art": "bun run src/devtools/play.ts modern-art",
-    "play:wonder-draft": "bun run src/devtools/play.ts wonder-draft"
+    "play:wonder-draft": "bun run src/devtools/play.ts wonder-draft",
+    "play:roborally": "bun run src/devtools/play.ts roborally",
+    "play:auto-battler": "bun run src/devtools/play.ts auto-battler"
   },
   "dependencies": {
     "effect": "^4.1.6"
