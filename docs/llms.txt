@@ -1,11 +1,12 @@
-# ludic — LLM Index (Stages 1–7)
+# ludic — LLM Index (Stages 1–9)
 
 > Effect-native (`effect` v4), headless, deterministic TypeScript game engine.
 > JS-engine agnostic (verified on Bun and Node.js).
 
 ## Key Files
-- `docs/PLAN.md`: 7-stage roadmap and verification criteria.
-- `docs/GUIDE.md`: Mental model, quickstart, CLI usage, benchmark runner (`bun run benchmark`), and local docs site generation (`bun run docs:generate`).
+- `docs/PLAN.md`: 9-stage roadmap and verification criteria.
+- `docs/ACCEPTANCE.md`: 22 stable acceptance contracts (`VISION-*` and `WEB-*`) with non-offsetting critical gates.
+- `docs/GUIDE.md`: Mental model, quickstart, CLI usage, Web Studio (`bun run dev:studio`), perf baselines (`bun run bench:perf`), benchmark runner (`bun run benchmark`), and local docs site generation (`bun run docs:generate`).
 - `docs/llms-full.txt`: Complete machine-generated LLM reference (primitive catalog, invariants, anti-patterns, and compact DSL projections of all reference games).
 - `game-engine-manifesto-implementation.md`: Full architectural manifesto.
 
@@ -24,6 +25,11 @@
 - `ludic/ir`: `GAME_IR_SCHEMA_VERSION`, `GameIRSchema`, `extractGameIR`, `decodeGameIR`, `projectGameDsl`, `PRIMITIVE_CATALOG`, `PrimitiveCatalogSchema`, `renderLlmsFullText`.
 - `ludic/agents`: `AGENT_TOOL_DEFINITIONS`, `createAgentToolbox` (`observe`, `legalActions`, `actionChoices`, `inspect`, `explainRule`, `simulate`, `compare`, `commit`).
 - `ludic/benchmark`: `evaluatePrototype`, `runBenchmarkSuite`, `formatBenchmarkReport`, `BenchmarkReportSchema`, `RulebookSpec`, `ConformanceFixture`.
+- `ludic/verification`: `ACCEPTANCE_CONTRACTS`, `evaluateAcceptanceScorecard`, `formatAcceptanceMarkdown`, `canonicalJsonString`, `runPropertyCheck`, `exploreFiniteGameGraph`, `solveTicTacToeMinimax`, `independentVickreyOracle`, `independentCallMarketOracle`, `auditObservationalEquivalence`, `runMutationChecks`.
+- `ludic/client`: `GameClient`, `createGameClient`, `createLocalClientTransport`, `createGatewayClientTransport`, `createWebSocketClientTransport`, `createReplayClientTransport`, `createSimulationBranchTransport`, `Scenario`, `createScenarioRegistry`.
+- `ludic/server`: `GameApplication`, `createMatchServer`, `makeMemoryMatchMetadataStore`, `firstLegalBotDriver`, `seededRandomBotDriver`.
+- `ludic/server/ws`: `startLudicServer`, `makeJsonFileMatchMetadataStore` (Node/Bun HTTP + WebSocket server & atomic disk metadata store).
+- `ludic/web`: `renderDomInspectorHtml`, `createDomInspectorController`, `renderSvgBoardHtml`, `createSvgRendererController`, `renderStudioShellHtml`, `flattenLegalActions`, `escapeStudioHtml`.
 - `ludic/devtools`: `createInspectorSession`, `extractApiSymbolsFromDts`, `renderMarkdown`, `generateDocsSiteFiles`.
 - `ludic/devtools/cli`: `runInteractiveCli`.
 - `ludic/examples/tic-tac-toe`: `TicTacToeGame`.

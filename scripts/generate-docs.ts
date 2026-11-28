@@ -145,6 +145,27 @@ const modules: readonly ApiModuleInput[] = [
     dtsFiles: readDtsFilesInDir("verification")
   },
   {
+    id: "client",
+    title: "Framework-Neutral GameClient, Transports & Scenarios",
+    importPath: "ludic/client",
+    summary: "Framework-neutral GameClient protocol with explicit capabilities, pluggable Local/Gateway/WebSocket/Replay/SimulationBranch transports, and declarative Scenario fixtures.",
+    dtsFiles: readDtsFilesInDir("client")
+  },
+  {
+    id: "server",
+    title: "MatchServer, Lobby Lifecycle, Bots & WebSocket Adapter",
+    importPath: "ludic/server",
+    summary: "Durable MatchServer lifecycle (Lobby -> Active -> Dormant -> Completed -> Archived), generic public/private lobbies, observing bot seats, offline deadline sweeping, restart recovery, and live HTTP+WebSocket server (ludic/server/ws).",
+    dtsFiles: readDtsFilesInDir("server")
+  },
+  {
+    id: "web",
+    title: "Web Studio, Universal DOM Inspector & Interactive SVG Renderer",
+    importPath: "ludic/web",
+    summary: "Two independent zero-rules renderers (schema-driven DOM Inspector and interactive SVG Board Renderer) consuming the same GameClient contract, plus standalone Web Studio shell.",
+    dtsFiles: readDtsFilesInDir("web")
+  },
+  {
     id: "devtools",
     title: "Universal Inspector & Docs Generator",
     importPath: "ludic/devtools",

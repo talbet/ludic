@@ -176,3 +176,38 @@ This plan translates [game-engine-manifesto-implementation.md](../game-engine-ma
 - `createAgentToolbox` enforces viewer boundaries, detached outputs, input validation, and work limits across all 8 tools, never leaks raw snapshots or hidden state, and runs belief-sampled `simulate` / `compare` safely on hidden-information games.
 - `evaluatePrototype` passes with 100/100 score and 100% rulebook/fixture coverage on conforming prototypes and core reference games, while reliably flagging broken fixtures, zero/partial fixture sets, unverified private-window probes, or uncovered requirements.
 - `bun run test`, `bun run benchmark`, `bun run docs:generate`, and CLI smoke checks pass identically under Bun and Node.js ESM.
+
+---
+
+## Stage 8 — Verification Suite, Acceptance Contracts, Oracles & Mutation Testing (Implemented)
+
+### Deliverables
+1. **Acceptance Contract Ledger & Scorecard (`src/verification/index.ts`, `docs/ACCEPTANCE.md`)**:
+   - 22 stable contracts (`VISION-HEADLESS`..`VISION-RULEBOOK` and `WEB-TRANSPORT`..`WEB-PRIVATE`) with non-offsetting critical gates (`evaluateAcceptanceScorecard`, `formatAcceptanceMarkdown`).
+2. **Verification Harness (`ludic/verification`)**:
+   - Lossless canonical serializer (`canonicalJsonString`), deterministic seeded property runner with shrinking (`runPropertyCheck`), exhaustive finite BFS explorer (`exploreFiniteGameGraph`), independent differential oracles (`solveTicTacToeMinimax`, `independentVickreyOracle`, `independentCallMarketOracle`), observational-equivalence privacy auditor (`auditObservationalEquivalence`), and baseline-verified domain mutation suite (`runMutationChecks`).
+3. **Dual-Runtime Verification Suite & Performance Baselines (`test/stage8-verification-oracles-properties.test.ts`, `scripts/bench-perf.ts`)**:
+   - Exhaustive 5,478-state Tic-Tac-Toe verification, metamorphic checks (player renaming, arrival-order permutation, persistence substitution, human-vs-agent equivalence), fault injection, cross-game composition, and domain mutation kills.
+
+---
+
+## Stage 9 — Framework-Neutral GameClient, Durable MatchServer, Live WebSocket & Dual-Renderer Web Studio (Implemented)
+
+### Deliverables
+1. **Framework-Neutral Client Protocol & Scenarios (`src/client/index.ts`, `ludic/client`)**:
+   - `GameClient` (`createGameClient` / `GameClient.make`) with explicit `ClientCapabilities`, reactive subscription, viewer-safe `expectedRevision` checks, `queryActionChoices`, and 5 pluggable transports: `LocalClientTransport`, `GatewayClientTransport`, `WebSocketClientTransport`, read-only `ReplayClientTransport`, and isolated `SimulationBranchTransport`.
+   - Declarative `Scenario` fixtures (`Scenario.make`, `Scenario.fromSnapshot`, `Scenario.fromActions`, `createScenarioRegistry`).
+2. **Durable MatchServer & Live WebSocket Adapter (`src/server/index.ts`, `src/server/ws.ts`)**:
+   - `MatchServer` (`createMatchServer` / `GameApplication.make`) managing `Lobby -> Active -> Dormant -> Completed -> Archived` lifecycle, public/private lobbies with invite codes, bot seats running strictly on `observeSnapshot`, spectator joins, offline deadline sweeping (`sweepDeadlines`), and full server-restart recovery via `makeJsonFileSessionStore` + `makeJsonFileMatchMetadataStore`.
+   - `startLudicServer` (`ludic/server/ws`) providing HTTP Lobby/Studio APIs and first-frame authenticated WebSocket rooms (`/ws`) over `MultiplayerGateway`.
+3. **Dual Zero-Rules Renderers & Web Studio (`src/web/studio.ts`, `scripts/dev-studio.ts`)**:
+   - `createDomInspectorController` (generic schema-driven DOM Inspector) and `createSvgRendererController` (interactive SVG board/auction renderer) both driving the exact same `GameClient` protocol with zero rules logic, plus `bun run dev:studio`.
+
+### Verification Criteria (`test/stage9-client-server-web.test.ts`)
+- Identical canonical outcomes across Local, Gateway, and live WebSocket transports on both Tic-Tac-Toe and Sealed-Bid Auction (`WEB-TRANSPORT`).
+- Generic public/private lobbies, invite codes, ready states, bot seats, spectators, HTTP endpoints, and cross-match token isolation (`WEB-LOBBY`).
+- Progressive `queryActionChoices`, viewer-safe `expectedRevision` `StaleRevisionError` rejection, idempotent retries, and spectator submission enforcement (`WEB-RULES`).
+- Disconnect to `Dormant`, full server restart recovery from disk, offline deadline firing while `Dormant`, reconnect, and archiving (`WEB-RECOVERY`).
+- Direct scenario loading, read-only replay scrubbing, and isolated simulation branching (`WEB-SCENARIO`).
+- Dual renderers (`DOMInspectorController` + `SvgRendererController`) driving games through one `GameClient` protocol (`WEB-RENDER`, `WEB-INSPECTOR`).
+- Raw WebSocket wire-frame privacy inspection confirming zero leaked sealed bids or hidden hands to opponents or spectators (`WEB-PRIVATE`).

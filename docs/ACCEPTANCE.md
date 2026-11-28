@@ -20,16 +20,16 @@ Tracks the 22 stable acceptance contracts from the Verification, Frontend and Mu
 | `VISION-DOCS` | No | `implemented` | `1.0.0` | Offline API site (`docs/site/index.html`), `docs/GUIDE.md`, `docs/llms.txt`, `docs/llms-full.txt` | Independent blind coding-agent authoring trial pending |
 | `VISION-RULEBOOK` | No | `implemented` | `1.0.0` | `evaluatePrototype`, standalone held-out specs (`docs/benchmarks/`), `--candidate` CLI runner | Independent blind rulebook-to-prototype trial pending |
 
-## Web, Client & Multiplayer Contracts (Stage 9 — In Progress)
+## Web, Client & Multiplayer Contracts (Stage 9)
 
 | ID | Critical | Status | Rules Version | Evidence | Known Limitations |
 |---|---|---|---|---|---|
-| `WEB-TRANSPORT` | Yes | `unassessed` | `unassigned` | Scheduled for Stage 9 (`ludic/client` + `ludic/server`) | Pending Stage 9 implementation |
-| `WEB-LOBBY` | No | `unassessed` | `unassigned` | Scheduled for Stage 9 (`LobbyManager` / `MatchServer`) | Pending Stage 9 implementation |
-| `WEB-INSPECTOR` | No | `unassessed` | `unassigned` | Scheduled for Stage 9 (Web Studio DOM Inspector) | Pending Stage 9 implementation |
-| `WEB-RULES` | Yes | `unassessed` | `unassigned` | Scheduled for Stage 9 (`GameClient` progressive constraints + authoritative server) | Pending Stage 9 implementation |
-| `WEB-RECOVERY` | Yes | `unassessed` | `unassigned` | Scheduled for Stage 9 (WebSocket reconnect + server restart recovery) | Pending Stage 9 implementation |
-| `WEB-SCENARIO` | No | `unassessed` | `unassigned` | Scheduled for Stage 9 (`Scenario` registry + direct fixture loader) | Pending Stage 9 implementation |
-| `WEB-RENDER` | No | `unassessed` | `unassigned` | Scheduled for Stage 9 (DOM Inspector + SVG Renderer on one client protocol) | Pending Stage 9 implementation |
-| `WEB-AUTHOR` | No | `unassessed` | `unassigned` | Scheduled for Stage 9 (public client/web docs & examples) | Pending Stage 9 implementation |
-| `WEB-PRIVATE` | Yes | `unassessed` | `unassigned` | Scheduled for Stage 9 (live WebSocket wire-frame privacy audit) | Pending Stage 9 implementation |
+| `WEB-TRANSPORT` | Yes | `tested` | `1.0.0` | `test/stage9-client-server-web.test.ts` — identical canonical outcomes on Tic-Tac-Toe & Sealed Auction across `LocalClientTransport`, `GatewayClientTransport`, and live `WebSocketClientTransport` | Web Worker transport not yet bundled |
+| `WEB-LOBBY` | No | `tested` | `1.0.0` | `test/stage9-client-server-web.test.ts` — `MatchServer` public/private lobbies, invite codes, ready states, bot seats, spectator joins, and HTTP Lobby API across multiple games with zero game-specific lobby code | Social/account/ranking systems intentionally out of scope |
+| `WEB-INSPECTOR` | No | `tested` | `1.0.0` | `test/stage9-client-server-web.test.ts` + `src/web/studio.ts` — schema-driven `DOMInspectorController` plays Tic-Tac-Toe and Sealed Auction from scratch via `GameClient` | None |
+| `WEB-RULES` | Yes | `tested` | `1.0.0` | `test/stage9-client-server-web.test.ts` — progressive `queryActionChoices`, viewer-safe `expectedRevision` `StaleRevisionError` rejection, idempotent retries, and server-authenticated seat binding | None |
+| `WEB-RECOVERY` | Yes | `tested` | `1.0.0` | `test/stage9-client-server-web.test.ts` — disconnect `Active -> Dormant`, WebSocket reconnect cursor resume, offline deadline sweep while `Dormant`, and full server restart recovery via `JsonFileSessionStore` + `JsonFileMatchMetadataStore` | None |
+| `WEB-SCENARIO` | No | `tested` | `1.0.0` | `test/stage9-client-server-web.test.ts` — `Scenario.fromActions` / `Scenario.fromSnapshot` / `ScenarioRegistry` direct launch, read-only `ReplayClientTransport` step scrubbing, and isolated `SimulationBranchTransport` | None |
+| `WEB-RENDER` | No | `tested` | `1.0.0` | `test/stage9-client-server-web.test.ts` — `DOMInspectorController` and `SvgRendererController` drive Tic-Tac-Toe & Sealed Auction over the exact same `GameClient` contract with zero rules logic in renderers | PixiJS/Three.js renderers optional future consumers |
+| `WEB-AUTHOR` | No | `implemented` | `1.0.0` | Public `ludic/client`, `ludic/server`, `ludic/server/ws`, `ludic/web` API docs (`docs/site/index.html`), `docs/GUIDE.md`, and `scripts/dev-studio.ts` (`bun run dev:studio`) | Independent external-authoring trial pending |
+| `WEB-PRIVATE` | Yes | `tested` | `1.0.0` | `test/stage9-client-server-web.test.ts` — inspects RAW WebSocket wire frames sent to opponents and spectators during Sealed Auction bidding and Love Letter hidden hands; zero unauthorized private state leaks | Timing side-channel auditing is host-dependent |

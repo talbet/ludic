@@ -104,9 +104,24 @@ bun run play:racing
 # Evaluate a candidate prototype against a held-out rulebook specification (docs/benchmarks/*.md)
 bun run benchmark -- --rulebook <rulebook-key> --candidate <path-to-prototype.ts>
 
+# Run performance baselines across transitions, discovery, rollouts, enumeration, replay & IR
+bun run bench:perf
+
+# Launch the interactive Web Studio (HTTP + WebSocket MatchServer + DOM Inspector & SVG Renderer)
+bun run dev:studio -- --port 4173 --scenario tic-tac-toe:final-turn
+
 # Generate the local searchable HTML API documentation site (docs/site/index.html) & docs/llms-full.txt
 bun run docs:generate
 ```
+
+## Client Protocol, MatchServer & Web Studio (Stages 8–9)
+
+Ludic separates authoritative rules execution from networking and presentation:
+
+- **`ludic/verification`**: 22 stable acceptance contracts (`ACCEPTANCE_CONTRACTS`, `evaluateAcceptanceScorecard`), seeded property testing with shrinking (`runPropertyCheck`), exhaustive finite BFS exploration (`exploreFiniteGameGraph`), independent differential oracles (`solveTicTacToeMinimax`, `independentVickreyOracle`, `independentCallMarketOracle`), observational-equivalence privacy audits (`auditObservationalEquivalence`), and domain mutation testing (`runMutationChecks`).
+- **`ludic/client`**: Framework-neutral `GameClient` (`createGameClient`) with explicit `ClientCapabilities` (`mode`, `isReadOnly`, `isIsolated`, `canSubmit`, `canSwitchViewer`, `canStepReplay`) and pluggable transports (`createLocalClientTransport`, `createGatewayClientTransport`, `createWebSocketClientTransport`, `createReplayClientTransport`, `createSimulationBranchTransport`) plus declarative `Scenario` fixtures (`Scenario.make`, `Scenario.fromSnapshot`, `Scenario.fromActions`, `createScenarioRegistry`).
+- **`ludic/server` & `ludic/server/ws`**: Durable `MatchServer` (`createMatchServer` / `GameApplication.make`) implementing the `Lobby -> Active -> Dormant -> Completed -> Archived` lifecycle with public/private lobbies, invite codes, bot seats, spectator joins, offline deadline sweeping (`sweepDeadlines`), disk-backed restart recovery (`makeJsonFileMatchMetadataStore` + `makeJsonFileSessionStore`), and live HTTP+WebSocket transport (`startLudicServer`).
+- **`ludic/web`**: Two zero-rules renderers consuming the exact same `GameClient` protocol — `createDomInspectorController` (schema-driven Universal DOM Inspector) and `createSvgRendererController` (interactive SVG board/auction renderer) — plus the standalone Web Studio shell (`renderStudioShellHtml`).
 
 ## Reference Games
 
