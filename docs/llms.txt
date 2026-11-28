@@ -1,4 +1,4 @@
-# ludic — LLM Index (Stages 1–5)
+# ludic — LLM Index (Stages 1–6)
 
 > Effect-native (`effect` v4), headless, deterministic TypeScript game engine.
 > JS-engine agnostic (verified on Bun and Node.js).
@@ -9,14 +9,17 @@
 - `game-engine-manifesto-implementation.md`: Full architectural manifesto.
 
 ## Subpath Exports
-- `ludic/core`: `defineGame`, `defineGameSync`, `initGame`, `advance`, `submitCommand`, `triggerDeadline`, `withdrawSubmission`, `replayGame`, `serializeSnapshot`, `deserializeSnapshot`, `createSession`, `legalActionsForPlayer`, `queryActionChoices`, `inspectGame`, `projectGameSummary`, `cloneStrictJson`, `Viewer`, `EventVisibility`, `CompletionPolicy`, `TimeoutPolicy`, `SimulationSpec`, `GameError` tagged errors.
-- `ludic/flow`: `Flow` (`sequence`, `branch`, `until`, `repeat`, `decision`, `simultaneous`, `race`, `chance`, `transition`, `simulate`, `complete`), `compileFlow`, `formatFlowProgram`.
+- `ludic/core`: `defineGame`, `defineGameSync`, `initGame`, `advance`, `submitCommand`, `triggerDeadline`, `withdrawSubmission`, `replayGame`, `serializeSnapshot`, `deserializeSnapshot`, `createSession`, `legalActionsForPlayer`, `queryActionChoices`, `inspectGame`, `projectGameSummary`, `cloneStrictJson`, `Viewer`, `EventVisibility`, `CompletionPolicy`, `TimeoutPolicy`, `MergePolicy`, `SimulationSpec`, `GameError` tagged errors.
+- `ludic/flow`: `Flow` (`sequence`, `branch`, `until`, `repeat`, `decision`, `simultaneous`, `race`, `chance`, `transition`, `simulate`, `tick`, `interrupt`, `parallel`, `complete`), `compileFlow`, `formatFlowProgram`.
 - `ludic/actions`: `defineAction`, `querySelectionStep`, `discoverLegalPayloads`, `describeAction`, `validateSelectionPath`, `getActionJsonCodec`.
 - `ludic/decisions`: `Auction` (`resolveHighestBid`, `bidsFromSubmissions`), `TieBreak` (`firstSubmitted`, `seatOrder`, `noWinnerOnTie`, `custom`), `Conflict` (`resolveExclusiveClaims`).
 - `ludic/events`: `resolveTriggerQueue`, `Replacement` (`keep`, `cancel`, `replace`), `buildDependencyGraph`, `formatDependencyGraphMermaid`, `formatDependencyGraphText`.
 - `ludic/probability`: `Distribution` (`uniformInt`, `dice`, `bernoulli`, `categorical`, `product`, `permutation`), `ChanceService` (`seeded`, `fixed`, `replay`, `live`), `createPrngState`, `forkPrng`.
 - `ludic/simulation`: `runRollouts`, `compareActions`, `evaluateChanceBranches`, `randomPolicy`, `firstLegalPolicy`.
 - `ludic/information`: `observeSnapshot`, `projectEventForViewer`, `projectEventsForViewer`, `sanitizeErrorForViewer`, `observingRandomPolicy`, `toSimulationPolicy`, `verifyDeterminizationConsistency`, `runBeliefRollouts`, `compareActionsFromObservation`.
+- `ludic/persistence`: `SessionStore`, `makeMemorySessionStore`, `memorySessionStoreLayer`, `createPersistentSession`, `recoverPersistentSession`, `forkPersistentSession`, `PersistedSessionRecordSchema`, `validateSessionId`.
+- `ludic/persistence/fs`: `makeJsonFileSessionStore`, `jsonFileSessionStoreLayer` (Node/Bun atomic JSON file storage).
+- `ludic/multiplayer`: `ClientMessageSchema`, `ServerMessageSchema`, `decodeClientMessage`, `encodeServerMessage`, `decodeServerMessage`, `tokenAuthenticator`, `createMultiplayerGateway`, `createLocalTransportHub`.
 - `ludic/devtools`: `createInspectorSession`, `extractApiSymbolsFromDts`, `renderMarkdown`, `generateDocsSiteFiles`.
 - `ludic/devtools/cli`: `runInteractiveCli`.
 - `ludic/examples/tic-tac-toe`: `TicTacToeGame`.
@@ -26,13 +29,16 @@
 - `ludic/examples/wonder-draft`: `WonderDraftGame`, `makeWonderDraftGame`, `computeScienceScore`, `computeShields`.
 - `ludic/examples/roborally`: `RoboRallyGame`, `makeRoboRallyGame`, `PROGRAM_DECK`.
 - `ludic/examples/auto-battler`: `AutoBattlerGame`, `makeAutoBattlerGame`, `AutoBattlerCombatGame`, `PET_CATALOG`.
+- `ludic/examples/fantasy-skirmish`: `FantasySkirmishGame`, `makeFantasySkirmishGame`.
+- `ludic/examples/fantasy-racing`: `FantasyRacingGame`, `makeFantasyRacingGame`, `FantasyRaceSimGame`.
 
 ## Core Invariants
 1. Never store closures, generators, or fibers in `Snapshot.world`; all game state must satisfy `worldSchema` (JSON-serializable).
-2. All `Flow` instruction IDs, decision modes (`simultaneous`/`race`), and registry IDs (`actions`, `decisions`, `predicates`, `transitions`, `distributions`, `chanceHandlers`, `simulations`) are validated at `defineGame`.
-3. Every invalid command, withdrawal, or premature deadline fails with a typed `Schema.TaggedError` and leaves the `Snapshot` unchanged.
+2. All `Flow` instruction IDs, decision modes (`simultaneous`/`race`), and registry IDs (`actions`, `decisions`, `predicates`, `transitions`, `distributions`, `chanceHandlers`, `simulations`, `merges`) are validated at `defineGame`.
+3. Every invalid command, withdrawal, premature deadline, or parallel merge conflict fails with a typed `Schema.TaggedError` and leaves the `Snapshot` unchanged.
 4. `Chance` instructions and `Flow.simulate` seeds always run through `ChanceService` and emit `ChanceRecord`s so live, seeded, and fixed games replay identically via `replayGame`.
-5. Simulations and nested `Flow.simulate` child games always execute in isolated state and never mutate parent/live state except via explicit `applyResult`.
-6. Hidden-information games and private simultaneous windows enforce visibility across observations, pending submissions, legal actions, events, errors, and simulations; `runBeliefRollouts` and `compareActionsFromObservation` accept only `PlayerObservation` + an explicit `BeliefSampler` and fail with `MissingBeliefModelError` rather than falling back to privileged state.
+5. Simulations, `Flow.parallel` branches, and nested `Flow.simulate` child games always execute in isolated state and never mutate parent/live state except via explicit `applyResult` or `MergePolicySpec`.
+6. Hidden-information games, private simultaneous windows, and multiplayer wire sessions enforce visibility across observations, pending submissions, legal actions, events, errors, and simulations; `runBeliefRollouts` and `compareActionsFromObservation` accept only `PlayerObservation` + an explicit `BeliefSampler` and fail with `MissingBeliefModelError` rather than falling back to privileged state.
 7. Deadlines are authoritative recorded inputs (`triggerDeadline`), idempotent, mutex-serialized against concurrent submissions, and replayed deterministically from `ReplayLog`.
 8. Trigger queues (`resolveTriggerQueue`) resolve deterministically by `(virtualTime, priority, tieBreak)` with explicit replacement depth and event budget limits (`TriggerBudgetExceededError` or `stalemate`).
+9. Persistent sessions (`createPersistentSession`) enforce persist-before-publish and optimistic `storageRevision` concurrency (`PersistenceError`), preserving post-recovery command idempotency and exact replay.

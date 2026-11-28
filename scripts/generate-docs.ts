@@ -9,6 +9,8 @@ import { ModernArtGame } from "../src/examples/modern-art.js"
 import { WonderDraftGame } from "../src/examples/wonder-draft.js"
 import { RoboRallyGame } from "../src/examples/roborally.js"
 import { AutoBattlerCombatGame, AutoBattlerGame } from "../src/examples/auto-battler.js"
+import { FantasySkirmishGame } from "../src/examples/fantasy-skirmish.js"
+import { FantasyRaceSimGame, FantasyRacingGame } from "../src/examples/fantasy-racing.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, "..")
@@ -49,7 +51,7 @@ const modules: readonly ApiModuleInput[] = [
     id: "flow",
     title: "Inspectable Flow IR",
     importPath: "ludic/flow",
-    summary: "Declarative resumable flow combinators (sequence, branch, until, repeat, decision, simultaneous, race, chance, transition, simulate, complete).",
+    summary: "Declarative resumable flow combinators (sequence, branch, until, repeat, decision, simultaneous, race, chance, transition, simulate, tick, interrupt, parallel, complete).",
     dtsFiles: readDtsFilesInDir("flow")
   },
   {
@@ -95,6 +97,20 @@ const modules: readonly ApiModuleInput[] = [
     dtsFiles: readDtsFilesInDir("information")
   },
   {
+    id: "persistence",
+    title: "Durable Persistence & Session Recovery",
+    importPath: "ludic/persistence",
+    summary: "SessionStore Effect service, optimistic concurrency control, persist-before-publish sessions, crash recovery, forking, and atomic JSON file storage (ludic/persistence/fs).",
+    dtsFiles: readDtsFilesInDir("persistence")
+  },
+  {
+    id: "multiplayer",
+    title: "Transport-Agnostic Multiplayer Gateway",
+    importPath: "ludic/multiplayer",
+    summary: "Typed JSON wire protocol schemas, authenticated MultiplayerGateway with viewer-projected fan-out, cursor catchup/reconnect, and LocalTransportHub.",
+    dtsFiles: readDtsFilesInDir("multiplayer")
+  },
+  {
     id: "devtools",
     title: "Universal Inspector & Docs Generator",
     importPath: "ludic/devtools",
@@ -116,7 +132,10 @@ const site = generateDocsSiteFiles({
     WonderDraftGame,
     RoboRallyGame,
     AutoBattlerGame,
-    AutoBattlerCombatGame
+    AutoBattlerCombatGame,
+    FantasySkirmishGame,
+    FantasyRacingGame,
+    FantasyRaceSimGame
   ],
   guideMarkdown: fs.readFileSync(path.join(ROOT, "docs", "GUIDE.md"), "utf8"),
   planMarkdown: fs.readFileSync(path.join(ROOT, "docs", "PLAN.md"), "utf8"),

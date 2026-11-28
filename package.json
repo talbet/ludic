@@ -41,6 +41,18 @@
       "types": "./dist/information/index.d.ts",
       "import": "./dist/information/index.js"
     },
+    "./persistence": {
+      "types": "./dist/persistence/index.d.ts",
+      "import": "./dist/persistence/index.js"
+    },
+    "./persistence/fs": {
+      "types": "./dist/persistence/fs.d.ts",
+      "import": "./dist/persistence/fs.js"
+    },
+    "./multiplayer": {
+      "types": "./dist/multiplayer/index.d.ts",
+      "import": "./dist/multiplayer/index.js"
+    },
     "./devtools": {
       "types": "./dist/devtools/index.d.ts",
       "import": "./dist/devtools/index.js"
@@ -76,6 +88,14 @@
     "./examples/auto-battler": {
       "types": "./dist/examples/auto-battler.d.ts",
       "import": "./dist/examples/auto-battler.js"
+    },
+    "./examples/fantasy-skirmish": {
+      "types": "./dist/examples/fantasy-skirmish.d.ts",
+      "import": "./dist/examples/fantasy-skirmish.js"
+    },
+    "./examples/fantasy-racing": {
+      "types": "./dist/examples/fantasy-racing.d.ts",
+      "import": "./dist/examples/fantasy-racing.js"
     }
   },
   "scripts": {
@@ -91,7 +111,9 @@
     "play:modern-art": "bun run src/devtools/play.ts modern-art",
     "play:wonder-draft": "bun run src/devtools/play.ts wonder-draft",
     "play:roborally": "bun run src/devtools/play.ts roborally",
-    "play:auto-battler": "bun run src/devtools/play.ts auto-battler"
+    "play:auto-battler": "bun run src/devtools/play.ts auto-battler",
+    "play:skirmish": "bun run src/devtools/play.ts fantasy-skirmish",
+    "play:racing": "bun run src/devtools/play.ts fantasy-racing"
   },
   "dependencies": {
     "effect": "^4.1.6"

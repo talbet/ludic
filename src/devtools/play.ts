@@ -11,6 +11,8 @@ import {
   loveLetterHeuristicPolicy
 } from "../examples/love-letter.js"
 import { AutoBattlerCombatGame, AutoBattlerGame } from "../examples/auto-battler.js"
+import { FantasyRacingGame } from "../examples/fantasy-racing.js"
+import { FantasySkirmishGame } from "../examples/fantasy-skirmish.js"
 import { ModernArtGame } from "../examples/modern-art.js"
 import { RoboRallyGame } from "../examples/roborally.js"
 import { TicTacToeGame } from "../examples/tic-tac-toe.js"
@@ -46,9 +48,13 @@ if (gameName === "tic-tac-toe" || gameName === "ttt") {
   await runInteractiveCli(AutoBattlerGame, { seed })
 } else if (gameName === "auto-battler-combat") {
   await runInteractiveCli(AutoBattlerCombatGame, { seed })
+} else if (gameName === "fantasy-skirmish" || gameName === "skirmish") {
+  await runInteractiveCli(FantasySkirmishGame, { seed })
+} else if (gameName === "fantasy-racing" || gameName === "racing") {
+  await runInteractiveCli(FantasyRacingGame, { seed })
 } else {
   console.error(
-    `Unknown game "${gameName}". Available: tic-tac-toe, cant-stop, love-letter, modern-art, wonder-draft, roborally, auto-battler, auto-battler-combat`
+    `Unknown game "${gameName}". Available: tic-tac-toe, cant-stop, love-letter, modern-art, wonder-draft, roborally, auto-battler, auto-battler-combat, fantasy-skirmish, fantasy-racing`
   )
   exit(1)
 }

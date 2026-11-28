@@ -130,9 +130,29 @@ This plan translates [game-engine-manifesto-implementation.md](../game-engine-ma
 4. **Local Static API Documentation Site (`src/devtools/docs-site.ts`, `scripts/generate-docs.ts`)**:
    - `bun run docs:generate` builds a zero-dependency, offline-openable, searchable HTML documentation site (`docs/site/index.html`) extracting TypeScript signatures/JSDoc from all compiled module declarations, live `inspectGame()` manifests & dependency graphs for all reference games, `api-manifest.json`, and rendered guides.
 
-## Stage 6 — Complex Flow, Persistence & Multiplayer
-**Reference games:** Small fantasy skirmish, fantasy racing manager
-- `Flow.interrupt` reactions, `Flow.parallel` with explicit merge policies, `Flow.race`, virtual simulation clock, durable persistence adapters, and transport-agnostic multiplayer session adapters.
+## Stage 6 — Complex Flow, Persistence & Multiplayer (Implemented in this milestone)
+**Reference games:** Fantasy Skirmish (`ludic/examples/fantasy-skirmish`), Fantasy Racing Manager (`ludic/examples/fantasy-racing`)
+
+### Deliverables
+1. **Complex Flow & Virtual Clock (`src/flow/`, `src/core/`)**:
+   - `Flow.tick(id, amount)` advancing `Snapshot.virtualTime` independently of `logicalTime` and wall-clock deadlines.
+   - `Flow.interrupt(id, { predicateId?, specId, cancelledPredicateId, body, onCancel? })` opening guarded reaction windows (with optional deadlines/timeouts) that either cancel into `onCancel` or proceed to `body`, fully serializable mid-interrupt.
+   - `Flow.parallel(id, { branches, mergeId })` executing independent sub-flows concurrently from a cloned base world, tagging open branch windows (`parallelBranchId`), sharing parent execution budgets, routing submissions/withdrawals/deadlines/legal-action queries to each branch's isolated world, and joining via explicit `MergePolicySpec` (`MergePolicy.disjointFields`, `MergePolicy.byBranchOrder`, `MergePolicy.custom`, failing cleanly with `ParallelMergeConflictError` on conflict).
+2. **Durable Persistence (`src/persistence/index.ts`, `src/persistence/fs.ts`)**:
+   - `SessionStore` Effect `Context.Service` (`SessionStore.memory`, `makeMemorySessionStore`, and atomic temp-file + rename `makeJsonFileSessionStore` in `ludic/persistence/fs`).
+   - Persist-before-publish `createPersistentSession` with optimistic `storageRevision` concurrency control (`PersistenceError`), full restart recovery (`recoverPersistentSession`, preserving persisted command idempotency acknowledgements), and timeline branching (`forkPersistentSession`).
+3. **Transport-Agnostic Multiplayer Adapter (`src/multiplayer/index.ts`)**:
+   - Typed JSON wire protocol (`ClientMessageSchema`, `ServerMessageSchema`), pluggable `MultiplayerAuthenticator` (`tokenAuthenticator`), non-spoofable player identity, `createMultiplayerGateway` (viewer-projected `SnapshotSync`, leak-free `EventsBatch` fan-out, cursor-based `sinceEventSeq` catchup/reconnect, sanitized `ErrorReply`, host-authorized `TriggerDeadline`, progressive `QueryActionChoices`), and JSON-wire `createLocalTransportHub`.
+4. **Reference Games (`src/examples/fantasy-skirmish.ts`, `src/examples/fantasy-racing.ts`)**:
+   - Fantasy Skirmish: 2-player tactical duel with `Flow.interrupt` reactions (`parry`, `counterspell`, timed `passReaction`), `onCancel` ripostes/drains, and mid-interrupt snapshot recovery (`bun run play:skirmish`).
+   - Fantasy Racing Manager: Manifesto §6 hybrid composing private sealed recruitment auctions (`Flow.simultaneous`), concurrent training & pari-mutuel betting (`Flow.parallel` + custom `MergePolicy`), and virtual-time automated races (`Flow.simulate` + `Flow.tick`) (`bun run play:racing`).
+
+### Verification Criteria
+- `Flow.tick` updates `Snapshot.virtualTime` deterministically without mutating wall-clock deadlines; `Flow.parallel` takes `max` virtual time across concurrent branches.
+- `Flow.interrupt` skips reaction windows when guard is false, cancels into `onCancel` on Parry/Counterspell, proceeds to `body` on pass or deadline timeout, and recovers cleanly from mid-interrupt JSON snapshots.
+- `Flow.parallel` merges disjoint fields, fails atomically with `ParallelMergeConflictError` on overlapping writes, supports interleaved multi-branch commands/withdrawals/deadlines/snapshot round-trips, enforces shared execution budgets, and replays identically.
+- `createPersistentSession` leaves state & event streams unchanged when `SessionStore.save` fails, enforces optimistic `VersionConflict`, recovers full state + idempotency deduplication across restarts (both memory and atomic disk JSON files), and supports independent `forkPersistentSession` timelines.
+- `createMultiplayerGateway` & `createLocalTransportHub` reject unauthenticated tokens, prevent player impersonation, isolate hidden state & private submissions across clients, deliver zero wire frames to uninvolved viewers during private submissions, support disconnect/reconnect cursor catchup, and sanitize errors over JSON wire frames.
 
 ## Stage 7 — Generalisation & Rulebook-to-Prototype Benchmark
 **Reference scenarios:** Held-out independent rulebooks
