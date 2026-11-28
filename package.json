@@ -73,6 +73,10 @@
       "types": "./dist/benchmark/index.d.ts",
       "import": "./dist/benchmark/index.js"
     },
+    "./verification": {
+      "types": "./dist/verification/index.d.ts",
+      "import": "./dist/verification/index.js"
+    },
     "./examples/tic-tac-toe": {
       "types": "./dist/examples/tic-tac-toe.d.ts",
       "import": "./dist/examples/tic-tac-toe.js"
@@ -126,6 +130,7 @@
     "test": "bun run typecheck && bun run build && bun run test:bun && bun run test:node",
     "docs:generate": "bun run build && bun run scripts/generate-docs.ts",
     "benchmark": "bun run scripts/run-benchmark.ts",
+    "bench:perf": "bun run scripts/bench-perf.ts",
     "play:ttt": "bun run src/devtools/play.ts tic-tac-toe",
     "play:cant-stop": "bun run src/devtools/play.ts cant-stop",
     "play:love-letter": "bun run src/devtools/play.ts love-letter",

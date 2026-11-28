@@ -138,6 +138,13 @@ const modules: readonly ApiModuleInput[] = [
     dtsFiles: readDtsFilesInDir("benchmark", ["held-out.d.ts"])
   },
   {
+    id: "verification",
+    title: "Acceptance Contracts, Properties, Oracles & Mutation Testing",
+    importPath: "ludic/verification",
+    summary: "22 stable acceptance contracts (ACCEPTANCE_CONTRACTS, evaluateAcceptanceScorecard), deterministic seeded property runner with shrinking, finite state-space explorer, independent oracles, observational-equivalence privacy audits, and domain mutation checks.",
+    dtsFiles: readDtsFilesInDir("verification")
+  },
+  {
     id: "devtools",
     title: "Universal Inspector & Docs Generator",
     importPath: "ludic/devtools",
