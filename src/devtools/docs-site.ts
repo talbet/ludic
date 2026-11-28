@@ -5,6 +5,7 @@ import {
 } from "../core/definition.js"
 import { formatDependencyGraphMermaid } from "../events/index.js"
 import { formatFlowProgram } from "../flow/index.js"
+import { projectGameDsl } from "../ir/index.js"
 
 // ---------------------------------------------------------------------------
 // Local Static API Documentation Site Generator (Pure, Zero-Dependency)
@@ -38,6 +39,8 @@ export interface DocsSiteInput {
   readonly guideMarkdown: string
   readonly planMarkdown: string
   readonly llmsText: string
+  readonly llmsFullText?: string
+  readonly primitiveCatalogJson?: string
 }
 
 export interface GeneratedDocsSite {
@@ -859,11 +862,14 @@ export const generateDocsSiteFiles = (input: DocsSiteInput): GeneratedDocsSite =
   })
 
   const usedGameSlugs = new Set<string>()
-  const gameManifests: readonly { readonly manifest: GameManifest; readonly slug: string }[] =
-    input.games.map((g) => {
-      const manifest = inspectGame(g)
-      return { manifest, slug: allocateUniqueId(usedGameSlugs, slugify(manifest.id) || "game") }
-    })
+  const gameManifests: readonly {
+    readonly game: GameDefinition<any, any>
+    readonly manifest: GameManifest
+    readonly slug: string
+  }[] = input.games.map((g) => {
+    const manifest = inspectGame(g)
+    return { game: g, manifest, slug: allocateUniqueId(usedGameSlugs, slugify(manifest.id) || "game") }
+  })
 
   // Build search index embedded as JS (works cleanly over file:// without CORS)
   const searchEntries: {
@@ -938,6 +944,7 @@ export const generateDocsSiteFiles = (input: DocsSiteInput): GeneratedDocsSite =
         ${navLink("guide.html", "Developer Guide")}
         ${navLink("plan.html", "Staged Roadmap")}
         ${navLink("llms.html", "llms.txt Reference")}
+        ${input.llmsFullText ? navLink("llms-full.html", "llms-full.txt") : ""}
       </ul>
       <h3>API Modules</h3>
       <ul>
@@ -1074,7 +1081,7 @@ const obs = await Effect.runPromise(session.getSnapshot()).then((snap) =>
   }
 
   // 3. Per-Game Live-Introspected Reference Pages
-  for (const { manifest, slug } of gameManifests) {
+  for (const { game, manifest, slug } of gameManifests) {
     const actionsHtml =
       manifest.actions.length === 0
         ? "<p><em>Automated game — no manual player actions.</em></p>"
@@ -1190,11 +1197,16 @@ const obs = await Effect.runPromise(session.getSnapshot()).then((snap) =>
             </tbody>
           </table></div>`
 
+    const dslText = projectGameDsl(game)
     const gameBody = `
       <h1>${escapeHtml(manifest.id)} <span style="font-size:0.95rem;color:var(--muted);font-weight:500;">v${escapeHtml(manifest.version)}</span></h1>
       <p class="lead">${escapeHtml(manifest.description)}</p>
       <h2>Flow IR</h2>
       <pre><code>${escapeHtml(formatFlowProgram(manifest.flow))}</code></pre>
+      <details>
+        <summary>Compact LLM DSL Projection (<code>projectGameDsl</code>)</summary>
+        <pre><code>${escapeHtml(dslText)}</code></pre>
+      </details>
       <h2>Decisions</h2>
       ${decisionsHtml}
       <h2>Actions &amp; JSON Schemas</h2>
@@ -1230,6 +1242,18 @@ const obs = await Effect.runPromise(session.getSnapshot()).then((snap) =>
     rootPrefix: "",
     bodyHtml: `<h1>llms.txt — Compact LLM Reference</h1><pre><code>${escapeHtml(input.llmsText)}</code></pre>`
   })
+  if (input.llmsFullText) {
+    files["llms-full.html"] = renderPage({
+      title: "llms-full.txt",
+      activePath: "llms-full.html",
+      rootPrefix: "",
+      bodyHtml: `<h1>llms-full.txt — Complete Machine-Generated LLM Reference</h1><p>Raw downloads: <a href="llms-full.txt"><code>llms-full.txt</code></a>${input.primitiveCatalogJson ? ` · <a href="primitive-catalog.json"><code>primitive-catalog.json</code></a>` : ""}</p><pre><code>${escapeHtml(input.llmsFullText)}</code></pre>`
+    })
+    files["llms-full.txt"] = input.llmsFullText
+  }
+  if (input.primitiveCatalogJson) {
+    files["primitive-catalog.json"] = input.primitiveCatalogJson
+  }
 
   // 5. Machine-readable API manifest JSON
   files["api-manifest.json"] = JSON.stringify(

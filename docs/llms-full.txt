@@ -1,0 +1,543 @@
+# ludic v0.1.0 — Complete LLM Reference (llms-full.txt)
+
+> Effect-native (effect@^4.1), headless, deterministic, JS-engine-agnostic TypeScript game engine.
+> Verified identically on Bun and Node.js ESM.
+
+## 1. Core Architectural Invariants
+1. **Pure JSON-serializable state:** All state lives in `Snapshot.world` validated by `worldSchema`. Never store closures, generators, or fibers in game state.
+2. **Compiled inspectable Flow IR:** Author control flow with `Flow.*` combinators (`sequence`, `branch`, `until`, `repeat`, `decision`, `simultaneous`, `race`, `chance`, `transition`, `simulate`, `tick`, `interrupt`, `parallel`, `complete`).
+3. **Zero unrecorded randomness:** Never call `Math.random()`. Use `Distribution.*` + `Flow.chance` + `ChanceService`.
+4. **Typed non-mutating errors:** Every invalid command, withdrawal, premature deadline, or merge conflict fails with a `Schema.TaggedError` and leaves state unchanged.
+5. **Information boundaries everywhere:** Enforce `Viewer` (`Player`, `Public`, `Privileged`) across observations, pending windows, legal actions, events, errors, simulations, and multiplayer wire frames. Hidden-information rollouts require an explicit `BeliefSampler`.
+6. **Deterministic replay & persist-before-publish:** Replay logs capture initial snapshot, inputs, chance outcomes, and custom budgets; persistent sessions commit to `SessionStore` before updating memory or publishing events.
+
+## 2. Primitive Catalog
+
+### defineGameSync (`ludic/core`)
+- **Signature:** `defineGameSync<S, Obs = S>(input: GameDefinitionInput<S, Obs>): GameDefinition<S, Obs>`
+- **Summary:** Compiles and cross-validates a complete game definition (Flow IR, actions, decisions, predicates, transitions, distributions, simulations, merges, information policy).
+- **Invariant:** All instruction IDs, decision modes, and registry references are validated at definition time.
+- **Invariant:** World state must satisfy `worldSchema` and remain strictly JSON-serializable (no closures, generators, or fibers).
+- **Avoid:** Do not mutate `world` in place inside actions or transitions; always return a new immutable object.
+- **Avoid:** Do not capture mutable runtime configuration (like wall-clock start times) in closures outside `world`.
+```ts
+const Game = defineGameSync<World>({ id: "my-game", version: "1.0.0", description: "...", worldSchema, initialWorld, flow, actions, decisions })
+```
+
+### createSession (`ludic/core`)
+- **Signature:** `createSession<S, Obs>(game, options?: InitOptions<S>): Effect<GameSession<S, Obs>, GameError, ChanceService>`
+- **Summary:** Creates an in-memory authoritative game session with mutex-serialized atomic commands, player-scoped idempotency, replay logging, snapshot export/restore, and PubSub event streaming.
+- **Invariant:** Commands are deduplicated per `(playerId, commandId)` and bound to canonical request parameters.
+- **Invariant:** Invalid commands fail with typed `GameError` and leave state unchanged.
+```ts
+const session = yield* createSession(Game, { seed: 42 })
+```
+
+### replayGame (`ludic/core`)
+- **Signature:** `replayGame<S>(game, log: ReplayLog, options?: AdvanceOptions): Effect<TransitionResult<S>, GameError>`
+- **Summary:** Deterministically replays an entire `ReplayLog` (initial snapshot, commands, withdrawals, deadlines, chance records, and custom budgets) and verifies causal alignment.
+- **Invariant:** Replayed final snapshot, virtualTime, and event stream match the authoritative session byte-for-byte.
+```ts
+const replayed = yield* replayGame(Game, yield* session.getReplayLog())
+```
+
+### Flow (`ludic/flow`)
+- **Signature:** `Flow.{sequence, branch, until, repeat, decision, simultaneous, race, chance, transition, simulate, tick, interrupt, parallel, complete}`
+- **Summary:** Declarative, serializable control-flow combinators compiled into a flat instruction table with explicit loop and execution budgets.
+- **Invariant:** Every instruction has a unique non-empty ID so continuations serialize as pure JSON frames.
+- **Invariant:** Use `Flow.simultaneous` for private/public joint collection barriers, `Flow.interrupt` for guarded reactions, `Flow.parallel` + `MergePolicy` for concurrent sub-flows, `Flow.simulate` for nested child games, and `Flow.tick` for virtual simulation clocks.
+- **Avoid:** Never use JS async/await or generator suspension to model game turns or reactions.
+```ts
+Flow.sequence("root", Flow.until("loop", { predicateId: "isDone", body: Flow.decision("turn", "pickMove") }), Flow.complete("end"))
+```
+
+### MergePolicy (`ludic/core`)
+- **Signature:** `MergePolicy.{disjointFields, byBranchOrder, custom}`
+- **Summary:** Explicit merge policies for joining concurrent `Flow.parallel` branches with codec-aware field diffing and typed `ParallelMergeConflictError` rejection.
+- **Invariant:** `disjointFields` fails atomically if two branches modify the same top-level field or if an encoded change cannot map to decoded fields.
+- **Invariant:** Branch worlds and branch events are deep-cloned before merge so rejected merges never mutate prior state.
+```ts
+MergePolicy.disjointFields<World>({ id: "disjoint", description: "Require disjoint branch edits" })
+```
+
+### defineAction (`ludic/actions`)
+- **Signature:** `defineAction<S, P>(spec: ActionSpec<S, P>): ActionSpec<S, P>`
+- **Summary:** Declares an inspectable player intent with Effect `Schema` parameter codec, Draft 2020-12 JSON Schema export, optional progressive dependent `selections`, `validate`, `legalPayloads`, and pure `apply`.
+- **Invariant:** Action payloads are strict JSON cloned and schema-decoded before `validate` and `apply`.
+- **Invariant:** Supply `legalPayloads` or `selections` so generic inspectors, rollouts, and agents can discover legal moves.
+```ts
+defineAction<World, { amount: number }>({ id: "bid", description: "Place bid", paramsSchema: Schema.Struct({ amount: Schema.Int }), legalPayloads: ..., apply: ... })
+```
+
+### Auction & Conflict (`ludic/decisions`)
+- **Signature:** `Auction.{resolveHighestBid, bidsFromSubmissions}, TieBreak.{firstSubmitted, seatOrder, noWinnerOnTie, custom}, Conflict.resolveExclusiveClaims`
+- **Summary:** Composable resolvers for first-price/second-price (Vickrey) sealed auctions, tie-breaking, and exclusive resource claims inside simultaneous `resolveJoint` callbacks.
+- **Invariant:** All tie-breaking is deterministic based on participant order or explicit submission order.
+```ts
+Auction.resolveHighestBid(bids, { pricing: "second-price", tieBreak: TieBreak.firstSubmitted })
+```
+
+### resolveTriggerQueue & buildDependencyGraph (`ludic/events`)
+- **Signature:** `resolveTriggerQueue(input): Effect<TriggerQueueResult<S>, TriggerBudgetExceededError>; buildDependencyGraph(input): MechanicDependencyGraph`
+- **Summary:** Deterministic priority event queue supporting `Replacement` (keep/cancel/replace), primary handlers, reactive triggers, sequential/snapshot simultaneous semantics, cycle/budget guards, and static synergy/cycle graphs.
+- **Invariant:** Events order deterministically by `(virtualTime ASC, priority DESC, tieBreak)`.
+- **Invariant:** Explicit `maxEvents` and `maxReplacementDepth` prevent infinite trigger loops.
+```ts
+resolveTriggerQueue({ world, initialEvents, handlers, replacements, triggers, maxEvents: 100 })
+```
+
+### Distribution & ChanceService (`ludic/probability`)
+- **Signature:** `Distribution.{uniformInt, dice, bernoulli, categorical, product, permutation}; ChanceService.{seeded, fixed, replay, live}`
+- **Summary:** Inspectable probability distributions (with exact finite enumeration) and replaceable Effect `ChanceService` layers emitting replayable `ChanceRecord`s.
+- **Invariant:** Never call `Math.random()` inside game rules; route all randomness through `Flow.chance` and `ChanceService`.
+```ts
+Distribution.dice("roll2d6", 2, 6, "Roll 2d6")
+```
+
+### runRollouts & compareActions (`ludic/simulation`)
+- **Signature:** `runRollouts(game, snapshot, options); compareActions(game, snapshot, options); evaluateChanceBranches(dist, evaluate)`
+- **Summary:** Isolated Monte Carlo rollouts, paired-seed candidate action comparisons with 95% confidence intervals, and exact probability-weighted expectation over finite distributions.
+- **Invariant:** Simulations always clone via schema codecs and never mutate the source snapshot.
+```ts
+yield* compareActions(Game, snapshot, { windowId, samples: 50, perspectivePlayerId: "p1", evaluate })
+```
+
+### observeSnapshot & runBeliefRollouts (`ludic/information`)
+- **Signature:** `observeSnapshot(game, snapshot, viewer, events); runBeliefRollouts(game, observation, options); compareActionsFromObservation(...)`
+- **Summary:** Viewer-scoped projection for state, pending windows, legal actions, events, and errors, plus consistency-verified belief-sampled rollouts for hidden-information games.
+- **Invariant:** Hidden-information rollouts take ONLY `PlayerObservation` + an explicit `BeliefSampler` and fail with `MissingBeliefModelError` rather than reading hidden state.
+```ts
+const obs = observeSnapshot(Game, snapshot, Viewer.player("p1"), events)
+```
+
+### createPersistentSession & makeJsonFileSessionStore (`ludic/persistence`)
+- **Signature:** `createPersistentSession(game, { sessionId }); recoverPersistentSession(game, id); forkPersistentSession(game, src, dst); makeJsonFileSessionStore(dir)`
+- **Summary:** Durable persist-before-publish sessions backed by `SessionStore`, optimistic `(storageRevision, generationId)` concurrency, replay-verified crash recovery, timeline forking, and cross-process locked atomic JSON file storage (`ludic/persistence/fs`).
+- **Invariant:** Failed `store.save` leaves in-memory state and PubSub completely unchanged.
+- **Invariant:** Recovery verifies envelope metadata, replay alignment, and historical acknowledgements.
+```ts
+const sess = yield* createPersistentSession(Game, { sessionId: "match-1", seed: 7 })
+```
+
+### createMultiplayerGateway & createLocalTransportHub (`ludic/multiplayer`)
+- **Signature:** `createMultiplayerGateway(session, { sessionId, authenticator }); tokenAuthenticator(map); createLocalTransportHub(gateway)`
+- **Summary:** Transport-agnostic JSON wire gateway with non-spoofable frozen principals, leak-free viewer-projected fan-out, serialized async delivery, cursor/timelineId reconnect, and sanitized errors.
+- **Invariant:** `ClientMessage` carries no `playerId`; identity is derived strictly from the authenticated principal.
+- **Invariant:** Private submissions emit zero wire frames to uninvolved viewers.
+```ts
+const gateway = createMultiplayerGateway(session, { sessionId: "room-1", authenticator: tokenAuthenticator(tokens) })
+```
+
+### extractGameIR & projectGameDsl (`ludic/ir`)
+- **Signature:** `extractGameIR(game): GameIR; decodeGameIR(raw); projectGameDsl(gameOrIr, options?): string`
+- **Summary:** Versioned, schema-validated `GameIR` extraction with inferred capabilities and Draft 2020-12 schemas, plus compact LLM DSL projection for playing and developer agents.
+- **Invariant:** `GameIR` is strictly JSON-serializable and pinned by `irVersion` (`1.0.0`).
+```ts
+const ir = extractGameIR(Game); const dsl = projectGameDsl(ir, { viewer: Viewer.player("p1") })
+```
+
+### createAgentToolbox (`ludic/agents`)
+- **Signature:** `createAgentToolbox(session, options): AgentToolbox<S, Obs>`
+- **Summary:** Provider-neutral LLM playing-agent tool surface (`observe`, `legalActions`, `actionChoices`, `inspect`, `explainRule`, `simulate`, `compare`, `commit`, `toolDefinitions`) enforcing viewer visibility and information-safe rollouts.
+- **Invariant:** Agent tools obey the exact same visibility, authorization, and belief-sampling rules as human clients.
+```ts
+const tools = createAgentToolbox(session, { viewer: Viewer.player("p1"), belief, evaluate })
+```
+
+### evaluatePrototype & runBenchmarkSuite (`ludic/benchmark`)
+- **Signature:** `evaluatePrototype(game, options?): Effect<BenchmarkReport>; runBenchmarkSuite(entries): Effect<BenchmarkSuiteReport>`
+- **Summary:** Automated rulebook-to-prototype evaluation harness checking IR validity, rulebook traceability coverage, independent conformance fixtures, complete simulated games, snapshot round-trip equivalence, exact replay, error/idempotency safety, information boundaries, and inspector interoperability.
+- **Invariant:** Runs deterministically across both Bun and Node.js ESM with zero provider or UI dependencies.
+```ts
+const report = yield* evaluatePrototype(MyGame, { rulebook: MyRulebookSpec, seed: 42 })
+```
+
+## 3. Rulebook-to-Prototype Workflow
+1. Inventory entities, state schema, objectives, decision windows, chance nodes, and resolution order from the rulebook.
+2. Tag actions, decisions, transitions, triggers, simulations, and merges with `source: { document, section, page? }` for rule traceability.
+3. Author independent conformance fixtures (`ConformanceFixture`) directly from rulebook examples and edge cases.
+4. Verify with `evaluatePrototype(game, { rulebook })` — checking IR validity, rule coverage, fixtures, complete games, mid-game snapshot round-trip, exact replay, safety, and information boundaries.
+
+## 4. Reference Game DSL Projections
+
+### tic-tac-toe v1.0.0
+```text
+GAME tic-tac-toe@1.0.0 (ir=1.0.0) [progressiveselections]
+DESC Classic 3x3 Tic-tac-toe demonstrating Stage 1 kernel, progressive selections, and deterministic replay.
+FLOW
+  seq ttt.root:
+    until isGameOver (max=9):
+      seq ttt.turn:
+        decide activePlayerMove
+        do evaluateBoard
+    complete
+ACTIONS
+  action placeMark(row:integer, col:integer) [select: row:coordinate -> col:coordinate] — Place your mark on an empty cell (row 0-2, col 0-2) [@tic-tac-toe-rules:Taking a Turn]
+DECISIONS
+  decision activePlayerMove [mode=single vis=public rev=locked comp=FirstValid] actions=[placeMark] — Active player chooses an empty cell to mark [@tic-tac-toe-rules:Turn Order]
+```
+
+### cant-stop v1.0.0
+```text
+GAME cant-stop@1.0.0 (ir=1.0.0) [chance, progressiveselections]
+DESC Can't Stop push-your-luck dice game demonstrating Stage 2 explicit chance, repeated decisions, rollouts, and exact EV analysis.
+FLOW
+  seq cs.root:
+    until isGameOver (max=2000):
+      seq cs.turn:
+        do startTurn
+        until isTurnEnded (max=200):
+          seq cs.rollCycle:
+            chance roll4d6 -> applyRoll
+            if didBust:
+              do resolveBust
+            else:
+              seq cs.playRoll:
+                decide choosePairingSpec
+                decide continueOrStopSpec
+    complete
+ACTIONS
+  action choosePairing(columns:array) [select: columns:enum] — Choose a legal dice pairing to place or advance temporary runners [@cant-stop-rules:Pairing Dice & Placing Runners]
+  action rollAgain() — Push your luck and roll all four dice again [@cant-stop-rules:Continuing or Stopping]
+  action stop() — Lock in temporary runner progress, claim completed columns, and end your turn [@cant-stop-rules:Stopping & Claiming Columns]
+DECISIONS
+  decision choosePairingSpec [mode=single vis=public rev=locked comp=FirstValid] actions=[choosePairing] — Active player selects a legal dice pairing [@cant-stop-rules:Pairing Dice]
+  decision continueOrStopSpec [mode=single vis=public rev=locked comp=FirstValid] actions=[rollAgain, stop] — Active player chooses whether to roll again or bank progress [@cant-stop-rules:Continuing or Stopping]
+CHANCE
+  dist roll4d6 (dice support=1296) — Roll four standard six-sided dice
+```
+
+### love-letter v1.0.0
+```text
+GAME love-letter@1.0.0 (ir=1.0.0) [hiddenstate, chance, progressiveselections]
+DESC Classic 16-card Love Letter demonstrating Stage 3 hidden state, asymmetric observations, redacted logs, and belief-sampled rollouts.
+FLOW
+  seq ll.root:
+    chance shuffleLoveLetterDeck -> dealInitialHands
+    until isRoundOver (max=32):
+      seq ll.turn:
+        do startTurn
+        decide playCardSpec
+        do checkRoundEnd
+    complete
+ACTIONS
+  action playCard(card:"Guard"|"Priest"|"Baron"|"Handmaid"|"Prince"|"King"|"Countess"|"Princess", target:union, guess:union) [select: card:enum -> target:entity -> guess:enum] — Play one card from your hand, selecting target and Guard guess if applicable [@love-letter-rules:Taking a Turn & Card Effects]
+DECISIONS
+  decision playCardSpec [mode=single vis=public rev=locked comp=FirstValid] actions=[playCard] — Active player plays one of their two cards [@love-letter-rules:Taking a Turn]
+CHANCE
+  dist shuffleLoveLetterDeck (permutation support=10897286400) — Uniformly shuffle the 16-card Love Letter deck
+```
+
+### modern-art v1.0.0
+```text
+GAME modern-art@1.0.0 (ir=1.0.0) [simultaneousdecisions, racedecisions, deadlines]
+DESC Multi-format art auction game demonstrating Stage 4 sealed-bid (first/second price), English ascending, Dutch descending race, revisions, and deadlines.
+FLOW
+  seq ma.root:
+    until allLotsCompleted (max=100):
+      seq ma.lotCycle:
+        do openCurrentLot
+        if isSealedLot:
+          simultaneous sealedBidSpec
+        else:
+          if isEnglishLot:
+            seq ma.englishAuction:
+              until isEnglishOver (max=500):
+                decide englishBidSpec
+              do settleEnglishAuction
+          else:
+            until isCurrentLotDone (max=100):
+              race dutchAcceptSpec
+        do advanceToNextLot
+    do settleSeason
+    complete
+ACTIONS
+  action submitSealedBid(bid:integer) — Submit a private sealed bid (0 to pass) within your available gold balance [@modern-art-rules:Sealed-Bid Auction]
+  action placeEnglishBid(bid:integer) — Raise the public ascending bid above the current high bid [@modern-art-rules:Open Ascending Auction]
+  action passEnglish() — Drop out of the current ascending auction [@modern-art-rules:Open Ascending Auction]
+  action acceptDutchPrice() — Claim the current lot immediately at the posted Dutch price (first valid claim wins) [@modern-art-rules:Dutch Descending Auction]
+DECISIONS
+  decision sealedBidSpec [mode=simultaneous vis=private rev=editable comp=All deadline(timeout=DefaultAction)] actions=[submitSealedBid] — All players privately submit sealed bids for the current lot [@modern-art-rules:Sealed-Bid Auction]
+  decision englishBidSpec [mode=single vis=public rev=locked comp=FirstValid deadline(timeout=DefaultAction)] actions=[placeEnglishBid, passEnglish] — Active bidder raises the public ascending bid or passes [@modern-art-rules:Open Ascending Auction]
+  decision dutchAcceptSpec [mode=race vis=public rev=locked comp=FirstValid deadline(timeout=Pass)] actions=[acceptDutchPrice] — First player to claim the current Dutch price wins immediately; deadline drops the price [@modern-art-rules:Dutch Descending Auction]
+```
+
+### wonder-draft v1.0.0
+```text
+GAME wonder-draft@1.0.0 (ir=1.0.0) [hiddenstate, chance, simultaneousdecisions, deadlines, progressiveselections]
+DESC 7 Wonders-style simultaneous 3-player card drafting demonstrating Stage 4 private simultaneous collection, withdrawable/editable choices, deadlines, and hand rotation.
+FLOW
+  seq wd.root:
+    chance shuffleWonderDeck -> dealDraftHands
+    until isDraftComplete (max=5):
+      simultaneous simultaneousDraftSpec
+    do scoreAge
+    complete
+ACTIONS
+  action draftCard(cardId:string, mode:"build"|"sell") [select: cardId:enum -> mode:enum] — Secretly pick one card from your current hand to build into your tableau or sell for +3 gold [@wonder-draft-rules:Simultaneous Card Selection]
+DECISIONS
+  decision simultaneousDraftSpec [mode=simultaneous vis=private rev=withdrawable comp=All deadline(timeout=DefaultAction)] actions=[draftCard] — All players simultaneously and privately choose one card from their hand to build or sell [@wonder-draft-rules:Simultaneous Drafting]
+CHANCE
+  dist shuffleWonderDeck (permutation support=6402373705728000) — Uniformly shuffle the 18-card Wonder Draft age deck
+```
+
+### roborally-factory v1.0.0
+```text
+GAME roborally-factory@1.0.0 (ir=1.0.0) [hiddenstate, chance, simultaneousdecisions, deadlines, triggers]
+DESC RoboRally-inspired factory arena with secret simultaneous 3-register programming and deterministic trigger-queue resolution
+FLOW
+  seq rr.root:
+    until isRaceOver (max=8):
+      seq rr.round:
+        chance programDeck -> dealHands
+        simultaneous programSpec
+        do resolveRegisters
+    do finalizeRace
+    complete
+ACTIONS
+  action programRegisters(r1:integer, r2:integer, r3:integer) — Secretly program 3 distinct card indices (0..3) from your hand for registers 1-3 [@roborally-rules:Programming Phase]
+DECISIONS
+  decision programSpec [mode=simultaneous vis=private rev=editable comp=All deadline(timeout=DefaultAction)] actions=[programRegisters] — Secretly program 3 registers simultaneously [@roborally-rules:Programming Phase]
+CHANCE
+  dist programDeck (permutation support=479001600) — Shuffled 12-card RoboRally movement deck
+```
+
+### critter-clash v1.0.0
+```text
+GAME critter-clash@1.0.0 (ir=1.0.0) [chance, nestedsimulations]
+DESC Super Auto Pets-inspired auto battler composing persistent shop preparation with isolated nested Flow.simulate combat
+FLOW
+  seq ab.root:
+    until isSeasonOver (max=8):
+      seq ab.round:
+        chance shopPool -> refreshShopHandler
+        until isShopReady (max=25):
+          decide shopTurn
+        do matchOpponent
+        simulate resolveBattle
+        do checkSeasonWinner
+    complete
+ACTIONS
+  action buyPet(shopIndex:integer) — Buy a pet from the shop for 3 gold (max 3 team slots) [@critter-clash-rules:Shop Phase]
+  action buyMelon(teamIndex:integer) — Buy Melon Armor (4) for a pet on your team for 3 gold [@critter-clash-rules:Shop Phase]
+  action sellPet(teamIndex:integer) — Sell a pet from your team for 1 gold [@critter-clash-rules:Shop Phase]
+  action endShop() — Lock your team and start the automated battle simulation [@critter-clash-rules:Shop Phase]
+DECISIONS
+  decision shopTurn [mode=single vis=public rev=locked comp=FirstValid] actions=[buyPet, buyMelon, sellPet, endShop] — Buy pets, equip Melon Armor, sell pets, or lock team to battle [@critter-clash-rules:Shop Phase]
+CHANCE
+  dist shopPool (permutation support=5040) — Shuffled pet species pool for refreshing the 3-slot shop
+SIMULATIONS
+  sim resolveBattle -> critter-clash-battle@1.0.0 — Runs isolated AutoBattlerCombatGame and applies persistent trophy/life settlement
+```
+
+### critter-clash-battle v1.0.0
+```text
+GAME critter-clash-battle@1.0.0 (ir=1.0.0) [triggers]
+DESC Standalone automated auto-battler combat simulation with deterministic trigger queue, Melon Armor replacement, and summon synergies
+FLOW
+  seq battle.root:
+    do runStartOfBattle
+    until isBattleOver (max=35):
+      do resolveSingleClash
+    do finalizeBattle
+    complete
+ACTIONS
+```
+
+### fantasy-skirmish v1.0.0
+```text
+GAME fantasy-skirmish@1.0.0 (ir=1.0.0) [deadlines, interrupts]
+DESC Tactical 2-player fantasy duel featuring Flow.interrupt reaction windows (Parry, Counterspell, and timed passes).
+FLOW
+  seq skirmishRoot:
+    until isSkirmishOver (max=200):
+      seq skirmishTurn:
+        decide declareAction
+        interrupt if canDefenderReact via reactToAction (cancelIf=pendingActionCancelled):
+          body:
+            do resolveDeclaredAction
+          onCancel:
+            do resolveCancelledAction
+        do advanceSkirmishTurn
+    complete
+ACTIONS
+  action strike() — Spend 1 stamina to declare a melee strike (4 dmg; interruptible by Parry) [@fantasy-skirmish-rules:2.1-attacks]
+  action fireball() — Spend 2 mana to cast Fireball (5 dmg; interruptible by Counterspell) [@fantasy-skirmish-rules:2.2-spells]
+  action meditate() — Recover +2 stamina and +2 mana (cannot be interrupted) [@fantasy-skirmish-rules:2.3-recovery]
+  action parry() — Reaction: spend 2 stamina to cancel a Strike and riposte for 2 damage [@fantasy-skirmish-rules:3.1-reactions]
+  action counterspell() — Reaction: spend 2 mana to negate Fireball and drain 1 mana from caster [@fantasy-skirmish-rules:3.2-reactions]
+  action passReaction() — Decline to react and allow the declared action to resolve [@fantasy-skirmish-rules:3.3-pass]
+DECISIONS
+  decision declareAction [mode=single vis=public rev=locked comp=FirstValid] actions=[strike, fireball, meditate] — Active fighter declares Strike, Fireball, or Meditate [@fantasy-skirmish-rules:2-turn]
+  decision reactToAction [mode=single vis=public rev=locked comp=FirstValid deadline(timeout=DefaultAction)] actions=[parry, counterspell, passReaction] — Defending fighter may Parry, Counterspell, or Pass before resolution [@fantasy-skirmish-rules:3-interrupt]
+```
+
+### fantasy-racing v1.0.0
+```text
+GAME fantasy-racing@1.0.0 (ir=1.0.0) [hiddenstate, simultaneousdecisions, deadlines, parallelflows, nestedsimulations, virtualclock, custommerges]
+DESC Hybrid fantasy racing manager composing private sealed recruitment auctions, parallel training & betting, and virtual-time nested race simulations.
+FLOW
+  seq racingSeasonRoot:
+    until isSeasonFinished (max=20):
+      seq seasonWeek:
+        do prepareAuction
+        simultaneous sealedMountAuction
+        parallel (merge=mergePrepAndBetting):
+          branch training:
+            simultaneous chooseTraining
+          branch betting:
+            simultaneous placePariMutuelBet
+        simulate runAutomatedRace
+        tick +7
+        do advanceSeasonRound
+    complete
+ACTIONS
+  action submitBid(amount:integer) — Submit a private sealed gold bid for the featured champion mount [@fantasy-racing-rules:1-auction]
+  action setTraining(regimen:"sprint"|"endurance"|"rest") — Choose your stable's training regimen for the upcoming race [@fantasy-racing-rules:2.1-training]
+  action placeBet(backedOwnerId:string, stake:integer) — Place a pari-mutuel wager on any manager's mount to win the race [@fantasy-racing-rules:2.2-betting]
+DECISIONS
+  decision sealedMountAuction [mode=simultaneous vis=private rev=withdrawable comp=All] actions=[submitBid] — All managers simultaneously submit private sealed bids for the auctioned mount [@fantasy-racing-rules:1-auction]
+  decision chooseTraining [mode=simultaneous vis=public rev=locked comp=All] actions=[setTraining] — Each manager simultaneously selects a training regimen for their mount [@fantasy-racing-rules:2.1-training]
+  decision placePariMutuelBet [mode=simultaneous vis=private rev=locked comp=All deadline(timeout=DefaultAction)] actions=[placeBet] — Each manager simultaneously wagers gold into a pari-mutuel pool on any mount to win the upcoming race (closes on all submissions or betting deadline) [@fantasy-racing-rules:2.2-betting]
+SIMULATIONS
+  sim runAutomatedRace -> fantasy-race-sim@1.0.0 — Runs the nested virtual-time FantasyRaceSimGame and settles race purses & pari-mutuel payouts
+MERGES
+  merge mergePrepAndBetting — Combines training plans from the training branch with pari-mutuel bets from the betting branch and escrows wager stakes
+```
+
+### fantasy-race-sim v1.0.0
+```text
+GAME fantasy-race-sim@1.0.0 (ir=1.0.0) [chance, virtualclock]
+DESC Deterministic virtual-time race simulation nested inside Fantasy Racing Manager via Flow.simulate and Flow.tick.
+FLOW
+  seq raceSimRoot:
+    until isRaceFinished (max=24):
+      seq raceSegment:
+        tick +10
+        chance strideDie -> applyRaceSegment
+    complete
+ACTIONS
+CHANCE
+  dist strideDie (uniformInt support=6) — Deterministic wind/stride variance seed for a 10-second race segment
+```
+
+## 5. Developer Guide
+
+# Ludic Developer Guide (Stages 1–7)
+
+Ludic is an Effect-native (`effect` v4), headless, deterministic TypeScript framework for decision-driven games.
+
+## Mental Model
+
+Every game is composed from explicit, serializable primitives:
+
+1. **State (`world` + `Snapshot<S>`)** — Immutable, schema-validated JSON state including the active continuation stack (`frames`), open decision windows (`pending`), PRNG state (`randomState`), monotonic `revision` / `logicalTime`, and optional simulation `virtualTime`.
+2. **Flow (`Flow.*`)** — Declarative control-flow tree (`sequence`, `branch`, `until`, `repeat`, `decision`, `simultaneous`, `race`, `chance`, `transition`, `simulate`, `tick`, `interrupt`, `parallel`, `complete`) compiled into a flat table of stable-ID instructions. Continuations are stored as JSON frames, never suspended JS generators or closures.
+3. **Actions (`defineAction`)** — Inspectable player intents with Effect `Schema` parameter validation, automatic Draft 2020-12 JSON Schema export, optional progressive dependent `selections`, rulebook `source` traceability, preconditions (`validate`), and pure deterministic `apply`.
+4. **Chance (`Distribution.*` + `ChanceService`)** — Explicit probabilistic nodes backed by replaceable Effect `Layer`s:
+   - `ChanceService.seeded` — Deterministic counter-based 32-bit SplitMix PRNG persisted in `Snapshot.randomState`.
+   - `ChanceService.fixed(outcomes)` — Fixed schema-validated outcomes for conformance tests.
+   - `ChanceService.replay(records)` — Strict replay verification against recorded `ChanceRecord`s.
+   - `ChanceService.live` — Live randomness that still emits `ChanceRecord`s for exact replay.
+5. **Simulation & Inspection (`runRollouts`, `evaluateChanceBranches`, `compareActions`, `createInspectorSession`)** — Isolated rollout cloning from any snapshot, exact finite probability-branch evaluation, paired-sample candidate action comparison with 95% confidence intervals, and a zero-UI universal inspector protocol + interactive CLI.
+6. **Information Boundaries & Belief Sampling (`ludic/information`)** — Explicit `Viewer` (`Player`, `Public`, `Privileged`), `EventVisibility` log redaction, `sanitizeErrorForViewer`, observation-only `ObservingAgentPolicy`, and information-safe `BeliefSampler` rollouts (`runBeliefRollouts`, `compareActionsFromObservation`) that never read live hidden state.
+7. **Collective & Simultaneous Decisions (`ludic/decisions`, `Flow.simultaneous`, `Flow.race`)** — Multi-participant private barriers, `locked`/`editable`/`withdrawable` revision policies, quorum & deadline completion (`triggerDeadline`), composable `Auction` (first/second-price, English, Dutch) & `Conflict` helpers, and full replay of revisions, withdrawals, and deadlines.
+8. **Deterministic Triggers, Nested Simulations & Dependency Graphs (`ludic/events`, `Flow.simulate`)** — Priority-ordered deterministic event queues with `Replacement` (keep/cancel/replace), `"sequential"` or `"snapshot"` simultaneous trigger semantics, explicit `maxEvents`/`maxReplacementDepth` cycle guards (`TriggerBudgetExceededError` or explicit `stalemate`), isolated nested `Flow.simulate` sub-games with typed result mapping, and static `buildDependencyGraph` synergy/cycle inspection.
+9. **Complex Flow, Virtual Clock, Persistence & Multiplayer (`Flow.tick`, `Flow.interrupt`, `Flow.parallel`, `ludic/persistence`, `ludic/multiplayer`)** — Explicit virtual simulation time (`Snapshot.virtualTime`), guarded reaction/interrupt windows with `onCancel`, concurrent parallel branches joined via explicit `MergePolicy` specs (`disjointFields`, `byBranchOrder`, `custom`), persist-before-publish durable sessions (`SessionStore`, optimistic concurrency, crash recovery, session forking, atomic JSON file adapter), and a transport-agnostic authenticated `MultiplayerGateway` with viewer-projected fan-out and cursor reconnect.
+10. **Versioned Game IR, Agent Toolbox & Rulebook Benchmark (`ludic/ir`, `ludic/agents`, `ludic/benchmark`)** — Schema-validated `GameIR` (`1.0.0`), compact token-efficient LLM DSL projection (`projectGameDsl`), machine-readable `PRIMITIVE_CATALOG` & `docs/llms-full.txt`, provider-neutral 8-tool playing-agent surface (`createAgentToolbox`), and automated `evaluatePrototype` / `runBenchmarkSuite` conformance harness.
+11. **Local API Documentation Site (`bun run docs:generate`)** — Generates a browsable, offline, searchable static HTML API documentation site in `docs/site/index.html` directly from compiled TypeScript declarations, live `inspectGame()` manifests, compact DSL projections, dependency graphs, `llms-full.txt`, `primitive-catalog.json`, and developer guides.
+
+## Defining a Game
+
+```ts
+import { Schema } from "effect"
+import { defineAction, defineGameSync, Flow, type Json } from "ludic"
+
+const WorldSchema = Schema.Struct({
+  score: Schema.Int,
+  done: Schema.Boolean
+})
+type World = typeof WorldSchema["Type"]
+
+const Increment = defineAction({
+  id: "increment",
+  description: "Add 1 to score",
+  paramsSchema: Schema.Struct({}) as unknown as Schema.Codec<Record<string, never>, Json, never, never>,
+  apply: (world: World) => ({
+    world: { ...world, score: world.score + 1, done: world.score + 1 >= 3 },
+    events: [{ type: "Incremented", payload: { score: world.score + 1 } }]
+  })
+})
+
+export const CounterGame = defineGameSync<World>({
+  id: "counter",
+  version: "1.0.0",
+  description: "Minimal counter example",
+  worldSchema: WorldSchema as unknown as Schema.Codec<World, Json, never, never>,
+  initialWorld: () => ({ score: 0, done: false }),
+  flow: Flow.sequence(
+    "root",
+    Flow.until("loop", {
+      predicateId: "isDone",
+      body: Flow.decision("step", "chooseIncrement")
+    }),
+    Flow.complete("done")
+  ),
+  actions: [Increment],
+  decisions: [
+    { id: "chooseIncrement", description: "Choose increment", participants: () => ["P1"], actions: ["increment"] }
+  ],
+  predicates: [
+    { id: "isDone", description: "Score reached 3", evaluate: (w) => w.done }
+  ]
+})
+```
+
+## Running & Playing
+
+```bash
+# Typecheck, build ESM declarations, and run tests in BOTH Bun and Node.js
+bun run test
+
+# Play Tic-tac-toe in the universal inspector CLI
+bun run play:ttt
+
+# Play Can't Stop (with exact bust probabilities and rollout EV analysis)
+bun run play:cant-stop
+
+# Play Love Letter (with player/public/privileged view switching & belief-sampled EV)
+bun run play:love-letter
+
+# Play Modern Art multi-format auctions (sealed, English, Dutch race + deadlines)
+bun run play:modern-art
+
+# Play Wonder Draft (7 Wonders-style simultaneous private card drafting)
+bun run play:wonder-draft
+
+# Play RoboRally Factory Arena (secret programming + deterministic trigger queue)
+bun run play:roborally
+
+# Play Critter Clash Auto Battler (shop preparation + nested Flow.simulate battles)
+bun run play:auto-battler
+
+# Play Fantasy Skirmish (tactical duel with Flow.interrupt reactions & deadlines)
+bun run play:skirmish
+
+# Play Fantasy Racing Manager (sealed auctions + Flow.parallel + nested virtual-time races)
+bun run play:racing
+
+# Evaluate a candidate prototype against a held-out rulebook specification (docs/benchmarks/*.md)
+bun run benchmark -- --rulebook <rulebook-key> --candidate <path-to-prototype.ts>
+
+# Generate the local searchable HTML API documentation site (docs/site/index.html) & docs/llms-full.txt
+bun run docs:generate
+```
+
+## Reference Games
+
+- **Stage 1 — Tic-tac-toe** (`ludic/examples/tic-tac-toe`): Minimal complete decision loop, progressive dependent `(row -> col)` selections, win/draw transitions, snapshot recovery, and deterministic replay.
+- **Stage 2 — Can't Stop** (`ludic/examples/cant-stop`): Push-your-luck repeated decisions, explicit `4d6` `Chance` instruction (`1,296` exact outcomes), official dice-pairing and 3-runner cap rules, exact next-roll bust probability via `evaluateChanceBranches`, and paired Monte Carlo rollouts comparing `rollAgain` vs `stop`.
+- **Stage 3 — Love Letter** (`ludic/examples/love-letter`): Hidden deck & private hands, asymmetric Priest/Baron/King observations, redacted event logs, error sanitization, Countess & Handmaid rules, and zero-leakage belief-sampled rollouts via `loveLetterBeliefSampler`.
+- **Stage 4 — Modern Art & Wonder Draft** (`ludic/examples/modern-art`, `ludic/examples/wonder-draft`): Private simultaneous sealed bids (first/second-price), English ascending auctions, Dutch descending `race` auctions, editable/withdrawable submissions, authoritative deadlines, and simultaneous pass-and-draft card selection with hand rotation.
+- **Stage 5 — RoboRally & Critter Clash Auto Battler** (`ludic/examples/roborally`, `ludic/examples/auto-battler`): Secret simultaneous 3-register programming, deterministic trigger queue with push chains, conveyors, lasers, shield/Melon Armor replacements, snapshot-semantics combat clashes, standalone nested `Flow.simulate` battles, and static mechanic dependency graphs.
+- **Stage 6 — Fantasy Skirmish & Fantasy Racing Manager** (`ludic/examples/fantasy-skirmish`, `ludic/examples/fantasy-racing`): Tactical duel with `Flow.interrupt` reaction windows (`parry`, `counterspell`, timed passes, `onCancel`), plus Manifesto §6 hybrid manager composing private sealed recruitment auctions (`Flow.simultaneous`), concurrent training & pari-mutuel betting (`Flow.parallel` + custom `MergePolicy`), and virtual-time automated races (`Flow.simulate` + `Flow.tick`).

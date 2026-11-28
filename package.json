@@ -61,6 +61,18 @@
       "types": "./dist/devtools/cli.d.ts",
       "import": "./dist/devtools/cli.js"
     },
+    "./ir": {
+      "types": "./dist/ir/index.d.ts",
+      "import": "./dist/ir/index.js"
+    },
+    "./agents": {
+      "types": "./dist/agents/index.d.ts",
+      "import": "./dist/agents/index.js"
+    },
+    "./benchmark": {
+      "types": "./dist/benchmark/index.d.ts",
+      "import": "./dist/benchmark/index.js"
+    },
     "./examples/tic-tac-toe": {
       "types": "./dist/examples/tic-tac-toe.d.ts",
       "import": "./dist/examples/tic-tac-toe.js"
@@ -96,6 +108,14 @@
     "./examples/fantasy-racing": {
       "types": "./dist/examples/fantasy-racing.d.ts",
       "import": "./dist/examples/fantasy-racing.js"
+    },
+    "./examples/coup-lite": {
+      "types": "./dist/examples/coup-lite.d.ts",
+      "import": "./dist/examples/coup-lite.js"
+    },
+    "./examples/market-maker": {
+      "types": "./dist/examples/market-maker.d.ts",
+      "import": "./dist/examples/market-maker.js"
     }
   },
   "scripts": {
@@ -105,6 +125,7 @@
     "test:node": "rm -rf dist-test && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js && rm -rf dist-test",
     "test": "bun run typecheck && bun run build && bun run test:bun && bun run test:node",
     "docs:generate": "bun run build && bun run scripts/generate-docs.ts",
+    "benchmark": "bun run scripts/run-benchmark.ts",
     "play:ttt": "bun run src/devtools/play.ts tic-tac-toe",
     "play:cant-stop": "bun run src/devtools/play.ts cant-stop",
     "play:love-letter": "bun run src/devtools/play.ts love-letter",
@@ -113,7 +134,9 @@
     "play:roborally": "bun run src/devtools/play.ts roborally",
     "play:auto-battler": "bun run src/devtools/play.ts auto-battler",
     "play:skirmish": "bun run src/devtools/play.ts fantasy-skirmish",
-    "play:racing": "bun run src/devtools/play.ts fantasy-racing"
+    "play:racing": "bun run src/devtools/play.ts fantasy-racing",
+    "play:coup": "bun run src/devtools/play.ts coup-lite",
+    "play:market": "bun run src/devtools/play.ts market-maker"
   },
   "dependencies": {
     "effect": "^4.1.6"

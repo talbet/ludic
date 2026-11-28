@@ -11,8 +11,10 @@ import {
   loveLetterHeuristicPolicy
 } from "../examples/love-letter.js"
 import { AutoBattlerCombatGame, AutoBattlerGame } from "../examples/auto-battler.js"
+import { CoupLiteGame } from "../examples/coup-lite.js"
 import { FantasyRacingGame } from "../examples/fantasy-racing.js"
 import { FantasySkirmishGame } from "../examples/fantasy-skirmish.js"
+import { MarketMakerGame } from "../examples/market-maker.js"
 import { ModernArtGame } from "../examples/modern-art.js"
 import { RoboRallyGame } from "../examples/roborally.js"
 import { TicTacToeGame } from "../examples/tic-tac-toe.js"
@@ -52,9 +54,13 @@ if (gameName === "tic-tac-toe" || gameName === "ttt") {
   await runInteractiveCli(FantasySkirmishGame, { seed })
 } else if (gameName === "fantasy-racing" || gameName === "racing") {
   await runInteractiveCli(FantasyRacingGame, { seed })
+} else if (gameName === "coup-lite" || gameName === "coup" || gameName === "crown-and-dagger") {
+  await runInteractiveCli(CoupLiteGame, { seed })
+} else if (gameName === "market-maker" || gameName === "market" || gameName === "spice-guild") {
+  await runInteractiveCli(MarketMakerGame, { seed })
 } else {
   console.error(
-    `Unknown game "${gameName}". Available: tic-tac-toe, cant-stop, love-letter, modern-art, wonder-draft, roborally, auto-battler, auto-battler-combat, fantasy-skirmish, fantasy-racing`
+    `Unknown game "${gameName}". Available: tic-tac-toe, cant-stop, love-letter, modern-art, wonder-draft, roborally, auto-battler, auto-battler-combat, fantasy-skirmish, fantasy-racing, coup-lite, market-maker`
   )
   exit(1)
 }

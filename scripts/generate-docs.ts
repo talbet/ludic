@@ -2,6 +2,7 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 import { generateDocsSiteFiles, type ApiModuleInput } from "../src/devtools/docs-site.js"
+import { PRIMITIVE_CATALOG, renderLlmsFullText } from "../src/ir/index.js"
 import { TicTacToeGame } from "../src/examples/tic-tac-toe.js"
 import { CantStopGame } from "../src/examples/cant-stop.js"
 import { LoveLetterGame } from "../src/examples/love-letter.js"
@@ -18,7 +19,8 @@ const DIST_DIR = path.join(ROOT, "dist")
 const OUT_DIR = path.join(ROOT, "docs", "site")
 
 const readDtsFilesInDir = (
-  dirName: string
+  dirName: string,
+  excludeFiles: readonly string[] = []
 ): readonly { readonly fileName: string; readonly content: string }[] => {
   const fullDir = path.join(DIST_DIR, dirName)
   if (!fs.existsSync(fullDir)) {
@@ -26,7 +28,11 @@ const readDtsFilesInDir = (
       `Missing compiled declarations in ${fullDir}. Run "bun run build" before generating docs.`
     )
   }
-  const entries = fs.readdirSync(fullDir).filter((f) => f.endsWith(".d.ts")).sort()
+  const excluded = new Set(excludeFiles)
+  const entries = fs
+    .readdirSync(fullDir)
+    .filter((f) => f.endsWith(".d.ts") && !excluded.has(f))
+    .sort()
   return entries.map((f) => ({
     fileName: `${dirName}/${f}`,
     content: fs.readFileSync(path.join(fullDir, f), "utf8")
@@ -111,6 +117,27 @@ const modules: readonly ApiModuleInput[] = [
     dtsFiles: readDtsFilesInDir("multiplayer")
   },
   {
+    id: "ir",
+    title: "Versioned Game IR, DSL & Primitive Catalog",
+    importPath: "ludic/ir",
+    summary: "Schema-validated GameIR (1.0.0), compact LLM DSL projection (projectGameDsl), PRIMITIVE_CATALOG, and renderLlmsFullText.",
+    dtsFiles: readDtsFilesInDir("ir")
+  },
+  {
+    id: "agents",
+    title: "Provider-Neutral Playing-Agent Toolbox",
+    importPath: "ludic/agents",
+    summary: "8-tool provider-neutral AgentToolbox (observe, legalActions, actionChoices, inspect, explainRule, simulate, compare, commit) with strict viewer isolation and JSON Schema definitions.",
+    dtsFiles: readDtsFilesInDir("agents")
+  },
+  {
+    id: "benchmark",
+    title: "Rulebook-to-Prototype Evaluation Harness",
+    importPath: "ludic/benchmark",
+    summary: "Automated prototype conformance suite (evaluatePrototype, runBenchmarkSuite, formatBenchmarkReport) verifying IR, rule coverage, fixtures, rollouts, snapshots, replay, safety, and privacy.",
+    dtsFiles: readDtsFilesInDir("benchmark", ["held-out.d.ts"])
+  },
+  {
     id: "devtools",
     title: "Universal Inspector & Docs Generator",
     importPath: "ludic/devtools",
@@ -119,27 +146,45 @@ const modules: readonly ApiModuleInput[] = [
   }
 ]
 
+// Released reference games (Stages 1-6). Held-out Stage 7 benchmark scenarios
+// (`docs/benchmarks/*.md`) are intentionally withheld from `docs/llms-full.txt`
+// and the published docs site so coding-agent benchmark runs remain uncontaminated.
+const games = [
+  TicTacToeGame,
+  CantStopGame,
+  LoveLetterGame,
+  ModernArtGame,
+  WonderDraftGame,
+  RoboRallyGame,
+  AutoBattlerGame,
+  AutoBattlerCombatGame,
+  FantasySkirmishGame,
+  FantasyRacingGame,
+  FantasyRaceSimGame
+] as const
+
+const guideMarkdown = fs.readFileSync(path.join(ROOT, "docs", "GUIDE.md"), "utf8")
+const planMarkdown = fs.readFileSync(path.join(ROOT, "docs", "PLAN.md"), "utf8")
+const llmsText = fs.readFileSync(path.join(ROOT, "docs", "llms.txt"), "utf8")
+const llmsFullText = renderLlmsFullText({
+  packageVersion: pkg.version,
+  games,
+  guideMarkdown
+})
+
+fs.writeFileSync(path.join(ROOT, "docs", "llms-full.txt"), llmsFullText, "utf8")
+
 const site = generateDocsSiteFiles({
   packageName: pkg.name,
   packageVersion: pkg.version,
   description: pkg.description,
   modules,
-  games: [
-    TicTacToeGame,
-    CantStopGame,
-    LoveLetterGame,
-    ModernArtGame,
-    WonderDraftGame,
-    RoboRallyGame,
-    AutoBattlerGame,
-    AutoBattlerCombatGame,
-    FantasySkirmishGame,
-    FantasyRacingGame,
-    FantasyRaceSimGame
-  ],
-  guideMarkdown: fs.readFileSync(path.join(ROOT, "docs", "GUIDE.md"), "utf8"),
-  planMarkdown: fs.readFileSync(path.join(ROOT, "docs", "PLAN.md"), "utf8"),
-  llmsText: fs.readFileSync(path.join(ROOT, "docs", "llms.txt"), "utf8")
+  games,
+  guideMarkdown,
+  planMarkdown,
+  llmsText,
+  llmsFullText,
+  primitiveCatalogJson: JSON.stringify(PRIMITIVE_CATALOG, null, 2)
 })
 
 fs.rmSync(OUT_DIR, { recursive: true, force: true })
@@ -150,6 +195,6 @@ for (const [relPath, content] of Object.entries(site.files)) {
 }
 
 console.log(
-  `Generated local API docs site in ${OUT_DIR} (${site.stats.pageCount} HTML pages, ${site.stats.moduleCount} modules, ${site.stats.symbolCount} symbols, ${site.stats.gameCount} games).`
+  `Generated docs/llms-full.txt (${llmsFullText.length} bytes) and local API docs site in ${OUT_DIR} (${site.stats.pageCount} HTML pages, ${site.stats.moduleCount} modules, ${site.stats.symbolCount} symbols, ${site.stats.gameCount} games).`
 )
 console.log(`Open locally: file://${path.join(OUT_DIR, "index.html")}`)

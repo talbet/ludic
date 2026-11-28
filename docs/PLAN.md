@@ -154,6 +154,25 @@ This plan translates [game-engine-manifesto-implementation.md](../game-engine-ma
 - `createPersistentSession` leaves state & event streams unchanged when `SessionStore.save` fails, enforces optimistic `VersionConflict`, recovers full state + idempotency deduplication across restarts (both memory and atomic disk JSON files), and supports independent `forkPersistentSession` timelines.
 - `createMultiplayerGateway` & `createLocalTransportHub` reject unauthenticated tokens, prevent player impersonation, isolate hidden state & private submissions across clients, deliver zero wire frames to uninvolved viewers during private submissions, support disconnect/reconnect cursor catchup, and sanitize errors over JSON wire frames.
 
-## Stage 7 — Generalisation & Rulebook-to-Prototype Benchmark
-**Reference scenarios:** Held-out independent rulebooks
-- Stable versioned IR + compact LLM DSL projection, machine-readable `llms-full.txt` and primitive catalog, and automated rulebook-to-prototype evaluation harness.
+## Stage 7 — Generalisation & Rulebook-to-Prototype Benchmark (Implemented in this milestone)
+**Reference scenarios:** Independently maintained held-out rulebooks (`docs/benchmarks/`)
+
+### Deliverables
+1. **Stable Versioned IR, Compact LLM DSL & Primitive Catalog (`src/ir/index.ts`, `ludic/ir`)**:
+   - Schema-validated `GameIR` (`GAME_IR_SCHEMA_VERSION = "1.0.0"`, `GameIRSchema`, `extractGameIR`, `decodeGameIR`) capturing world JSON Schema, capabilities, flow program, actions, decisions, distributions, chance handlers, simulations, merges, typed dependency graph, and rulebook citations.
+   - Token-efficient human/LLM DSL projection (`projectGameDsl`) with optional rule citations and automatic non-privileged redaction of privileged and private-context ticks.
+   - Machine-readable `PRIMITIVE_CATALOG` (`PrimitiveCatalogSchema`) and `renderLlmsFullText` generating `docs/llms-full.txt` and `docs/site/primitive-catalog.json`.
+2. **Provider-Neutral Playing-Agent Tool Surface (`src/agents/index.ts`, `ludic/agents`)**:
+   - `AGENT_TOOL_DEFINITIONS` (Draft 2020-12 JSON Schemas for LLM tool-calling adapters) and `createAgentToolbox` exposing 8 unified tools: `observe`, `legalActions`, `actionChoices`, `inspect`, `explainRule`, `simulate`, `compare`, and `commit`.
+   - Enforces frozen viewer identity, detached observations, strict runtime input validation, host-controlled simulation work caps, viewer-safe commit acknowledgements (no raw `Snapshot` leakage), sanitized errors, and `MissingBeliefModelError` whenever hidden state, restricted event history, or private execution contexts exist without a `BeliefSampler`.
+3. **Automated Rulebook-to-Prototype Evaluation Harness (`src/benchmark/index.ts`, `ludic/benchmark`)**:
+   - Structured `RulebookSpec` (`RuleRequirement`, `AmbiguityRecord`, `ConformanceFixture`) plus `evaluatePrototype`, `runBenchmarkSuite`, and `formatBenchmarkReport`.
+   - Automatically verifies IR schema validity, rule traceability coverage, independent rulebook fixtures (requiring every required rulebook requirement to be exercised by passing fixtures), complete simulated playthroughs, mid-game snapshot round-trip equivalence, deterministic replay, error & idempotency safety, structural information-boundary & private-window toolbox isolation, and inspector/agent-toolbox interoperability.
+4. **Held-Out Benchmark Runner & Updated Docs (`scripts/run-benchmark.ts`, `docs/benchmarks/`)**:
+   - Standalone held-out rulebook specifications withheld from released LLM docs (`docs/llms-full.txt` and `docs/site/`), plus an external candidate CLI runner (`bun run benchmark -- --rulebook <key> --candidate <module-path> [--export <name>]`).
+
+### Verification Criteria
+- `extractGameIR` and `decodeGameIR` round-trip cleanly across all reference games and reject malformed, cyclic, dangling, or mismatched-version IR documents.
+- `createAgentToolbox` enforces viewer boundaries, detached outputs, input validation, and work limits across all 8 tools, never leaks raw snapshots or hidden state, and runs belief-sampled `simulate` / `compare` safely on hidden-information games.
+- `evaluatePrototype` passes with 100/100 score and 100% rulebook/fixture coverage on conforming prototypes and core reference games, while reliably flagging broken fixtures, zero/partial fixture sets, unverified private-window probes, or uncovered requirements.
+- `bun run test`, `bun run benchmark`, `bun run docs:generate`, and CLI smoke checks pass identically under Bun and Node.js ESM.

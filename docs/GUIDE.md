@@ -1,4 +1,4 @@
-# Ludic Developer Guide (Stages 1–6)
+# Ludic Developer Guide (Stages 1–7)
 
 Ludic is an Effect-native (`effect` v4), headless, deterministic TypeScript framework for decision-driven games.
 
@@ -19,7 +19,8 @@ Every game is composed from explicit, serializable primitives:
 7. **Collective & Simultaneous Decisions (`ludic/decisions`, `Flow.simultaneous`, `Flow.race`)** — Multi-participant private barriers, `locked`/`editable`/`withdrawable` revision policies, quorum & deadline completion (`triggerDeadline`), composable `Auction` (first/second-price, English, Dutch) & `Conflict` helpers, and full replay of revisions, withdrawals, and deadlines.
 8. **Deterministic Triggers, Nested Simulations & Dependency Graphs (`ludic/events`, `Flow.simulate`)** — Priority-ordered deterministic event queues with `Replacement` (keep/cancel/replace), `"sequential"` or `"snapshot"` simultaneous trigger semantics, explicit `maxEvents`/`maxReplacementDepth` cycle guards (`TriggerBudgetExceededError` or explicit `stalemate`), isolated nested `Flow.simulate` sub-games with typed result mapping, and static `buildDependencyGraph` synergy/cycle inspection.
 9. **Complex Flow, Virtual Clock, Persistence & Multiplayer (`Flow.tick`, `Flow.interrupt`, `Flow.parallel`, `ludic/persistence`, `ludic/multiplayer`)** — Explicit virtual simulation time (`Snapshot.virtualTime`), guarded reaction/interrupt windows with `onCancel`, concurrent parallel branches joined via explicit `MergePolicy` specs (`disjointFields`, `byBranchOrder`, `custom`), persist-before-publish durable sessions (`SessionStore`, optimistic concurrency, crash recovery, session forking, atomic JSON file adapter), and a transport-agnostic authenticated `MultiplayerGateway` with viewer-projected fan-out and cursor reconnect.
-10. **Local API Documentation Site (`bun run docs:generate`)** — Generates a browsable, offline, searchable static HTML API documentation site in `docs/site/index.html` directly from compiled TypeScript declarations, live `inspectGame()` manifests, dependency graphs, and developer guides.
+10. **Versioned Game IR, Agent Toolbox & Rulebook Benchmark (`ludic/ir`, `ludic/agents`, `ludic/benchmark`)** — Schema-validated `GameIR` (`1.0.0`), compact token-efficient LLM DSL projection (`projectGameDsl`), machine-readable `PRIMITIVE_CATALOG` & `docs/llms-full.txt`, provider-neutral 8-tool playing-agent surface (`createAgentToolbox`), and automated `evaluatePrototype` / `runBenchmarkSuite` conformance harness.
+11. **Local API Documentation Site (`bun run docs:generate`)** — Generates a browsable, offline, searchable static HTML API documentation site in `docs/site/index.html` directly from compiled TypeScript declarations, live `inspectGame()` manifests, compact DSL projections, dependency graphs, `llms-full.txt`, `primitive-catalog.json`, and developer guides.
 
 ## Defining a Game
 
@@ -100,7 +101,10 @@ bun run play:skirmish
 # Play Fantasy Racing Manager (sealed auctions + Flow.parallel + nested virtual-time races)
 bun run play:racing
 
-# Generate the local searchable HTML API documentation site (docs/site/index.html)
+# Evaluate a candidate prototype against a held-out rulebook specification (docs/benchmarks/*.md)
+bun run benchmark -- --rulebook <rulebook-key> --candidate <path-to-prototype.ts>
+
+# Generate the local searchable HTML API documentation site (docs/site/index.html) & docs/llms-full.txt
 bun run docs:generate
 ```
 

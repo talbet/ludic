@@ -1,11 +1,12 @@
-# ludic — LLM Index (Stages 1–6)
+# ludic — LLM Index (Stages 1–7)
 
 > Effect-native (`effect` v4), headless, deterministic TypeScript game engine.
 > JS-engine agnostic (verified on Bun and Node.js).
 
 ## Key Files
 - `docs/PLAN.md`: 7-stage roadmap and verification criteria.
-- `docs/GUIDE.md`: Mental model, quickstart, CLI usage, and local docs site generation (`bun run docs:generate`).
+- `docs/GUIDE.md`: Mental model, quickstart, CLI usage, benchmark runner (`bun run benchmark`), and local docs site generation (`bun run docs:generate`).
+- `docs/llms-full.txt`: Complete machine-generated LLM reference (primitive catalog, invariants, anti-patterns, and compact DSL projections of all reference games).
 - `game-engine-manifesto-implementation.md`: Full architectural manifesto.
 
 ## Subpath Exports
@@ -20,6 +21,9 @@
 - `ludic/persistence`: `SessionStore`, `makeMemorySessionStore`, `memorySessionStoreLayer`, `createPersistentSession`, `recoverPersistentSession`, `forkPersistentSession`, `PersistedSessionRecordSchema`, `validateSessionId`.
 - `ludic/persistence/fs`: `makeJsonFileSessionStore`, `jsonFileSessionStoreLayer` (Node/Bun atomic JSON file storage).
 - `ludic/multiplayer`: `ClientMessageSchema`, `ServerMessageSchema`, `decodeClientMessage`, `encodeServerMessage`, `decodeServerMessage`, `tokenAuthenticator`, `createMultiplayerGateway`, `createLocalTransportHub`.
+- `ludic/ir`: `GAME_IR_SCHEMA_VERSION`, `GameIRSchema`, `extractGameIR`, `decodeGameIR`, `projectGameDsl`, `PRIMITIVE_CATALOG`, `PrimitiveCatalogSchema`, `renderLlmsFullText`.
+- `ludic/agents`: `AGENT_TOOL_DEFINITIONS`, `createAgentToolbox` (`observe`, `legalActions`, `actionChoices`, `inspect`, `explainRule`, `simulate`, `compare`, `commit`).
+- `ludic/benchmark`: `evaluatePrototype`, `runBenchmarkSuite`, `formatBenchmarkReport`, `BenchmarkReportSchema`, `RulebookSpec`, `ConformanceFixture`.
 - `ludic/devtools`: `createInspectorSession`, `extractApiSymbolsFromDts`, `renderMarkdown`, `generateDocsSiteFiles`.
 - `ludic/devtools/cli`: `runInteractiveCli`.
 - `ludic/examples/tic-tac-toe`: `TicTacToeGame`.
