@@ -7,6 +7,7 @@ import {
   type GameManifest,
   type SafeErrorView
 } from "../core/definition.js"
+export * from "./docs-site.js"
 import { MissingBeliefModelError, type GameError } from "../core/errors.js"
 import {
   legalActionsForPlayer,

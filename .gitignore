@@ -5,6 +5,7 @@ node_modules
 out
 dist
 dist-test
+docs/site
 *.tgz
 
 # code coverage
