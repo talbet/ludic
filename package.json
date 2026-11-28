@@ -77,6 +77,22 @@
       "types": "./dist/verification/index.d.ts",
       "import": "./dist/verification/index.js"
     },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "import": "./dist/client/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    },
+    "./server/ws": {
+      "types": "./dist/server/ws.d.ts",
+      "import": "./dist/server/ws.js"
+    },
+    "./web": {
+      "types": "./dist/web/studio.d.ts",
+      "import": "./dist/web/studio.js"
+    },
     "./examples/tic-tac-toe": {
       "types": "./dist/examples/tic-tac-toe.d.ts",
       "import": "./dist/examples/tic-tac-toe.js"
@@ -131,6 +147,7 @@
     "docs:generate": "bun run build && bun run scripts/generate-docs.ts",
     "benchmark": "bun run scripts/run-benchmark.ts",
     "bench:perf": "bun run scripts/bench-perf.ts",
+    "dev:studio": "bun run scripts/dev-studio.ts",
     "play:ttt": "bun run src/devtools/play.ts tic-tac-toe",
     "play:cant-stop": "bun run src/devtools/play.ts cant-stop",
     "play:love-letter": "bun run src/devtools/play.ts love-letter",
@@ -144,10 +161,12 @@
     "play:market": "bun run src/devtools/play.ts market-maker"
   },
   "dependencies": {
-    "effect": "^4.1.6"
+    "effect": "^4.1.6",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
     "typescript": "^7.0.2"
   }
 }
