@@ -1,4 +1,4 @@
-import { Effect, Match, Schema, Semaphore } from "effect"
+import { Effect, Exit, Match, Schema, Semaphore } from "effect"
 import type { GameError } from "../core/errors.js"
 import { queryActionChoices, type LegalActionGroup } from "../core/kernel.js"
 import type { GameSession } from "../core/session.js"
@@ -33,16 +33,19 @@ export const ClientMessageSchema = Schema.Union([
     commandId: Schema.String,
     windowId: Schema.String,
     actionId: Schema.String,
-    payload: Schema.Json
+    payload: Schema.Json,
+    expectedRevision: Schema.optionalKey(Schema.Int)
   }),
   Schema.TaggedStruct("Withdraw", {
     withdrawId: Schema.String,
-    windowId: Schema.String
+    windowId: Schema.String,
+    expectedRevision: Schema.optionalKey(Schema.Int)
   }),
   Schema.TaggedStruct("TriggerDeadline", {
     deadlineId: Schema.String,
     windowId: Schema.String,
-    observedAtMs: Schema.Int
+    observedAtMs: Schema.Int,
+    expectedRevision: Schema.optionalKey(Schema.Int)
   }),
   Schema.TaggedStruct("QueryActionChoices", {
     requestId: Schema.String,
@@ -74,6 +77,13 @@ const OutcomeWireSchema = Schema.Struct({
   summary: Schema.String
 })
 
+const WireCapabilitiesSchema = Schema.Struct({
+  canSubmit: Schema.Boolean,
+  canWithdraw: Schema.Boolean,
+  canTriggerDeadline: Schema.Boolean,
+  isReadOnly: Schema.Boolean
+})
+
 export const ServerMessageSchema = Schema.Union([
   Schema.TaggedStruct("SnapshotSync", {
     sessionId: Schema.String,
@@ -82,6 +92,7 @@ export const ServerMessageSchema = Schema.Union([
     gameId: Schema.String,
     gameVersion: Schema.String,
     viewer: ViewerSchema,
+    capabilities: Schema.optionalKey(WireCapabilitiesSchema),
     status: SnapshotStatusSchema,
     revision: Schema.Int,
     logicalTime: Schema.Int,
@@ -198,6 +209,11 @@ export const tokenAuthenticator = (
 export interface MultiplayerGatewayOptions {
   readonly sessionId: string
   readonly authenticator: MultiplayerAuthenticator
+  /**
+   * When provided, authoritative server-derived deadline clock (in the game's
+   * deadline timebase) overrides any client-supplied `observedAtMs` on `TriggerDeadline` (S4).
+   */
+  readonly resolveDeadlineTime?: () => number
 }
 
 export interface ConnectOptions {
@@ -234,6 +250,7 @@ export interface MultiplayerGateway {
     raw: string | ClientMessage
   ) => Effect.Effect<readonly ServerMessage[], never, ChanceService>
   readonly connectedClientCount: () => number
+  readonly notifyStateChanged?: () => Effect.Effect<void>
   readonly close?: () => void
 }
 
@@ -345,6 +362,11 @@ export const createMultiplayerGateway = <S, Obs = S>(
           ? obs.events.filter((e) => e.seq > sinceEventSeq)
           : obs.events
 
+      const canSubmit = principal.viewer._tag === "Player"
+      const canWithdraw = principal.viewer._tag === "Player"
+      const canTriggerDeadline = principal.isHost === true
+      const isReadOnly = !canSubmit && !canTriggerDeadline
+
       const message: Extract<ServerMessage, { readonly _tag: "SnapshotSync" }> = {
         _tag: "SnapshotSync",
         sessionId: options.sessionId,
@@ -353,6 +375,12 @@ export const createMultiplayerGateway = <S, Obs = S>(
         gameId: obs.gameId,
         gameVersion: obs.gameVersion,
         viewer: obs.viewer,
+        capabilities: {
+          canSubmit,
+          canWithdraw,
+          canTriggerDeadline,
+          isReadOnly
+        },
         status: obs.status,
         revision: obs.revision,
         logicalTime: obs.logicalTime,
@@ -576,13 +604,23 @@ export const createMultiplayerGateway = <S, Obs = S>(
                 }
               }
               const playerId = principal.viewer.playerId
+              const cmd = {
+                id: cmdMsg.commandId,
+                windowId: cmdMsg.windowId,
+                playerId,
+                actionId: cmdMsg.actionId,
+                payload: cmdMsg.payload
+              }
               const ackOrErr = yield* session
-                .submit({
-                  id: cmdMsg.commandId,
-                  windowId: cmdMsg.windowId,
-                  playerId,
-                  actionId: cmdMsg.actionId,
-                  payload: cmdMsg.payload
+                .submit(cmd, {
+                  ...(cmdMsg.expectedRevision !== undefined
+                    ? {
+                        expectedViewerRevision: {
+                          viewer: principal.viewer,
+                          revision: cmdMsg.expectedRevision
+                        }
+                      }
+                    : {})
                 })
                 .pipe(
                   Effect.map((ack) => ({ ok: true as const, ack })),
@@ -627,11 +665,21 @@ export const createMultiplayerGateway = <S, Obs = S>(
                 }
               }
               const playerId = principal.viewer.playerId
+              const withdrawInput = {
+                id: wMsg.withdrawId,
+                windowId: wMsg.windowId,
+                playerId
+              }
               const ackOrErr = yield* session
-                .withdraw({
-                  id: wMsg.withdrawId,
-                  windowId: wMsg.windowId,
-                  playerId
+                .withdraw(withdrawInput, {
+                  ...(wMsg.expectedRevision !== undefined
+                    ? {
+                        expectedViewerRevision: {
+                          viewer: principal.viewer,
+                          revision: wMsg.expectedRevision
+                        }
+                      }
+                    : {})
                 })
                 .pipe(
                   Effect.map((ack) => ({ ok: true as const, ack })),
@@ -675,11 +723,25 @@ export const createMultiplayerGateway = <S, Obs = S>(
                   ]
                 }
               }
+              const authoritativeNowMs = options.resolveDeadlineTime
+                ? options.resolveDeadlineTime()
+                : dlMsg.observedAtMs
+              const dlInput = {
+                id: dlMsg.deadlineId,
+                windowId: dlMsg.windowId,
+                observedAtMs: authoritativeNowMs
+              }
               const ackOrErr = yield* session
-                .triggerDeadline({
-                  id: dlMsg.deadlineId,
-                  windowId: dlMsg.windowId,
-                  observedAtMs: dlMsg.observedAtMs
+                .triggerDeadline(dlInput, {
+                  ...(options.resolveDeadlineTime ? { serverDerivedClock: true } : {}),
+                  ...(dlMsg.expectedRevision !== undefined
+                    ? {
+                        expectedViewerRevision: {
+                          viewer: principal.viewer,
+                          revision: dlMsg.expectedRevision
+                        }
+                      }
+                    : {})
                 })
                 .pipe(
                   Effect.map((ack) => ({ ok: true as const, ack })),
@@ -795,13 +857,15 @@ export const createMultiplayerGateway = <S, Obs = S>(
         }
         clients.set(slotId, slot)
         // Reconcile immediately in case a restore or mutation committed while the initial
-        // async handshake callback was pending (S39). Remove the slot if connect is
-        // interrupted before returning the connection handle.
+        // async handshake callback was pending (S39). Remove the slot if connect fails,
+        // defects (e.g. throwing formatter), or is interrupted before returning the handle (S7).
         yield* reconcileSlot(slot).pipe(
-          Effect.onInterrupt(() =>
-            Effect.sync(() => {
-              clients.delete(slotId)
-            })
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit)
+              ? Effect.sync(() => {
+                  clients.delete(slotId)
+                })
+              : Effect.void
           )
         )
 
@@ -856,6 +920,7 @@ export const createMultiplayerGateway = <S, Obs = S>(
       }),
 
     connectedClientCount: () => clients.size,
+    notifyStateChanged: () => fanOutToConnectedClients(),
     close: () => {
       unsubscribeRestore?.()
       clients.clear()
@@ -887,6 +952,7 @@ export interface LocalTransportHub {
     options?: ConnectOptions
   ) => Effect.Effect<LocalWireClient | null>
   readonly connectedClientCount: () => number
+  readonly notifyStateChanged?: () => Effect.Effect<void>
   readonly close?: () => void
 }
 

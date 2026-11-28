@@ -21,15 +21,20 @@ import {
   type InitOptions
 } from "../core/kernel.js"
 import {
+  assertExpectedViewerRevision,
   commandAckKey,
   commandRequestFingerprint,
   deadlineAckKey,
   deadlineRequestFingerprint,
   generateTimelineId,
+  matchesStoredDeadlineAck,
   withdrawAckKey,
   withdrawRequestFingerprint,
   type CommandAcknowledgement,
-  type GameSession
+  type GameSession,
+  type RestoreSnapshotOptions,
+  type SessionMutationOptions,
+  type SessionRevisionCheck
 } from "../core/session.js"
 import {
   ChanceRecordSchema,
@@ -76,6 +81,7 @@ export const PersistedSessionRecordSchema = Schema.Struct({
   storageRevision: Schema.Int,
   snapshot: Schema.Json,
   events: Schema.Array(GameEventSchema),
+  baselineEvents: Schema.optionalKey(Schema.Array(GameEventSchema)),
   initialSnapshot: Schema.Json,
   advanceInitial: Schema.Boolean,
   initialBudget: Schema.optionalKey(Schema.Int),
@@ -331,6 +337,7 @@ interface PersistentState<S> {
   readonly storageRevision: number
   readonly snapshot: Snapshot<S>
   readonly events: readonly GameEvent[]
+  readonly baselineEvents: readonly GameEvent[]
   readonly initialSnapshot: Json
   readonly advanceInitial: boolean
   readonly initialBudget?: number
@@ -404,7 +411,10 @@ const validateRecordEnvelopeAndAcks = <S>(
         : { snapshot: stagedInit, events: [], chanceRecords: [] }
 
       let currentSnapshot = initResult.snapshot
-      const allEvents: GameEvent[] = [...initResult.events]
+      const allEvents: GameEvent[] = [
+        ...(record.baselineEvents ?? []),
+        ...initResult.events
+      ]
       let consumedChance = 0
       let entryCursor = 0
 
@@ -669,6 +679,7 @@ const buildPersistentSessionHandle = <S, Obs>(
             gameVersion: game.version,
             initialSnapshot: s.initialSnapshot,
             advanceInitial: s.advanceInitial,
+            ...(s.baselineEvents.length > 0 ? { baselineEvents: s.baselineEvents } : {}),
             ...(s.initialBudget !== undefined ? { initialBudget: s.initialBudget } : {}),
             ...(Object.keys(s.stepBudgets).length > 0
               ? { stepBudgets: s.stepBudgets }
@@ -718,6 +729,9 @@ const buildPersistentSessionHandle = <S, Obs>(
           storageRevision: nextStorageRevision,
           snapshot: encodedNextSnap,
           events: nextEvents,
+          ...(current.baselineEvents.length > 0
+            ? { baselineEvents: current.baselineEvents }
+            : {}),
           initialSnapshot: current.initialSnapshot,
           advanceInitial: current.advanceInitial,
           ...(current.initialBudget !== undefined
@@ -759,7 +773,7 @@ const buildPersistentSessionHandle = <S, Obs>(
 
     const submit = (
       rawCommand: Command,
-      advanceOptions?: AdvanceOptions
+      advanceOptions?: SessionMutationOptions
     ): Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService> =>
       mutex.withPermits(1)(
         Effect.gen(function* () {
@@ -800,6 +814,12 @@ const buildPersistentSessionHandle = <S, Obs>(
             }
           }
 
+          yield* assertExpectedViewerRevision(
+            current.snapshot,
+            advanceOptions?.expectedViewerRevision,
+            command.actionId
+          )
+
           const stagedSnapshot = yield* cloneSnapshotForStaging(game, current.snapshot)
           const transition = yield* submitCommand(
             game,
@@ -837,7 +857,7 @@ const buildPersistentSessionHandle = <S, Obs>(
 
     const triggerDeadlineFn = (
       rawInput: DeadlineInput,
-      advanceOptions?: AdvanceOptions
+      advanceOptions?: SessionMutationOptions
     ): Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService> =>
       mutex.withPermits(1)(
         Effect.gen(function* () {
@@ -853,7 +873,14 @@ const buildPersistentSessionHandle = <S, Obs>(
 
           if (Object.hasOwn(current.acknowledgements, ackKey)) {
             const existing = current.acknowledgements[ackKey]!
-            if (existing.requestFingerprint !== fingerprint) {
+            if (
+              !matchesStoredDeadlineAck(
+                existing.requestFingerprint,
+                fingerprint,
+                input.windowId,
+                advanceOptions?.serverDerivedClock
+              )
+            ) {
               return yield* new ActionSchemaError({
                 actionId: "triggerDeadline",
                 message: `Deadline ID "${input.id}" was already used with different parameters`
@@ -865,6 +892,12 @@ const buildPersistentSessionHandle = <S, Obs>(
               result: existing.result
             }
           }
+
+          yield* assertExpectedViewerRevision(
+            current.snapshot,
+            advanceOptions?.expectedViewerRevision,
+            "triggerDeadline"
+          )
 
           const stagedSnapshot = yield* cloneSnapshotForStaging(game, current.snapshot)
           const transition = yield* triggerDeadline(
@@ -902,7 +935,8 @@ const buildPersistentSessionHandle = <S, Obs>(
       )
 
     const withdrawFn = (
-      rawInput: WithdrawInput
+      rawInput: WithdrawInput,
+      withdrawOptions?: { readonly expectedViewerRevision?: SessionRevisionCheck }
     ): Effect.Effect<CommandAcknowledgement<S>, GameError> =>
       mutex.withPermits(1)(
         Effect.gen(function* () {
@@ -930,6 +964,12 @@ const buildPersistentSessionHandle = <S, Obs>(
               result: existing.result
             }
           }
+
+          yield* assertExpectedViewerRevision(
+            current.snapshot,
+            withdrawOptions?.expectedViewerRevision,
+            "withdrawSubmission"
+          )
 
           const stagedSnapshot = yield* cloneSnapshotForStaging(game, current.snapshot)
           const transition = yield* withdrawSubmission(
@@ -964,7 +1004,8 @@ const buildPersistentSessionHandle = <S, Obs>(
       )
 
     const restoreSnapshot = (
-      serialized: string | Json
+      serialized: string | Json,
+      restoreOptions?: RestoreSnapshotOptions
     ): Effect.Effect<
       Snapshot<S>,
       SnapshotDecodeError | SnapshotVersionMismatchError
@@ -991,6 +1032,9 @@ const buildPersistentSessionHandle = <S, Obs>(
               const current = yield* Ref.get(stateRef)
               const restored = yield* deserializeSnapshot(game, serialized)
               const encodedRestored = yield* encodeSnapshot(game, restored)
+              const restoredEvents: readonly GameEvent[] = restoreOptions?.events
+                ? (cloneStrictJson(restoreOptions.events as unknown as Json) as unknown as readonly GameEvent[])
+                : []
               const nextStorageRevision = current.storageRevision + 1
               const nextTimelineId = generateTimelineId()
 
@@ -1002,7 +1046,8 @@ const buildPersistentSessionHandle = <S, Obs>(
                 gameVersion: game.version,
                 storageRevision: nextStorageRevision,
                 snapshot: encodedRestored,
-                events: [],
+                events: restoredEvents,
+                ...(restoredEvents.length > 0 ? { baselineEvents: restoredEvents } : {}),
                 initialSnapshot: encodedRestored,
                 advanceInitial: false,
                 replayEntries: [],
@@ -1026,7 +1071,8 @@ const buildPersistentSessionHandle = <S, Obs>(
                     timelineId: nextTimelineId,
                     storageRevision: nextStorageRevision,
                     snapshot: restored,
-                    events: [],
+                    events: restoredEvents,
+                    baselineEvents: restoredEvents,
                     initialSnapshot: encodedRestored,
                     advanceInitial: false,
                     stepBudgets: {},
@@ -1058,6 +1104,15 @@ const buildPersistentSessionHandle = <S, Obs>(
     const eventStream = (): Stream.Stream<GameEvent> =>
       Stream.fromPubSub(pubsub)
 
+    const peekAcknowledgement = (ackKey: string): Effect.Effect<string | null> =>
+      Ref.get(stateRef).pipe(
+        Effect.map((s) =>
+          Object.hasOwn(s.acknowledgements, ackKey)
+            ? s.acknowledgements[ackKey]!.requestFingerprint
+            : null
+        )
+      )
+
     return {
       sessionId,
       generationId: initialState.generationId,
@@ -1073,6 +1128,7 @@ const buildPersistentSessionHandle = <S, Obs>(
       exportSnapshot,
       restoreSnapshot,
       onTimelineRestored,
+      peekAcknowledgement,
       eventStream
     }
   })
@@ -1134,6 +1190,7 @@ export const createPersistentSession = <S, Obs = S>(
       storageRevision: saved.storageRevision,
       snapshot: initResult.snapshot,
       events: initResult.events,
+      baselineEvents: [],
       initialSnapshot: encodedInitialSnapshot,
       advanceInitial: true,
       ...(options.budget !== undefined ? { initialBudget: options.budget } : {}),
@@ -1169,6 +1226,7 @@ export const recoverPersistentSession = <S, Obs = S>(
       storageRevision: record.storageRevision,
       snapshot: verified.snapshot,
       events: record.events,
+      baselineEvents: record.baselineEvents ?? [],
       initialSnapshot: record.initialSnapshot,
       advanceInitial: record.advanceInitial,
       ...(record.initialBudget !== undefined
@@ -1226,6 +1284,7 @@ export const forkPersistentSession = <S, Obs = S>(
       storageRevision: saved.storageRevision,
       snapshot: verified.snapshot,
       events: saved.events,
+      baselineEvents: saved.baselineEvents ?? [],
       initialSnapshot: saved.initialSnapshot,
       advanceInitial: saved.advanceInitial,
       ...(saved.initialBudget !== undefined

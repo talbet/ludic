@@ -199,6 +199,14 @@ export class PersistenceError extends Schema.TaggedError<PersistenceError>()(
   }
 ) {}
 
+export class StaleRevisionError extends Schema.TaggedError<StaleRevisionError>()(
+  "StaleRevisionError",
+  {
+    expectedRevision: Schema.Int,
+    actualRevision: Schema.Int
+  }
+) {}
+
 export type GameError =
   | InvalidFlowProgramError
   | SnapshotVersionMismatchError
@@ -224,3 +232,4 @@ export type GameError =
   | NestedSimulationError
   | ParallelMergeConflictError
   | PersistenceError
+  | StaleRevisionError

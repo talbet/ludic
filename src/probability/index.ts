@@ -130,6 +130,54 @@ export interface Distribution<A = Json> {
 
 export type AnyDistribution = Distribution<any>
 
+const cryptoRandomUint32 = (): number => {
+  const cryptoObj = (globalThis as {
+    readonly crypto?: { readonly getRandomValues?: (arr: Uint32Array) => Uint32Array }
+  }).crypto
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== "function") {
+    throw new Error(
+      "Cryptographically secure Web Crypto (crypto.getRandomValues) is required for live randomness"
+    )
+  }
+  const buf = new Uint32Array(1)
+  cryptoObj.getRandomValues(buf)
+  return buf[0]!
+}
+
+/**
+ * Unbiased cryptographic uniform BigInt in `[0n, boundBig - 1n]` via 64-bit
+ * rejection sampling (handles all safe-integer ranges including `[MIN_SAFE_INTEGER, MAX_SAFE_INTEGER]`, S1).
+ */
+const cryptoRandomBigBelow = (boundBig: bigint): bigint => {
+  if (boundBig <= 1n) return 0n
+  const range = 1n << 64n
+  if (boundBig > range) {
+    throw new Error(`cryptoRandomBigBelow: bound ${boundBig.toString()} exceeds 64-bit sampling range`)
+  }
+  const maxUnbiased = (range / boundBig) * boundBig
+  while (true) {
+    const hi = BigInt(cryptoRandomUint32())
+    const lo = BigInt(cryptoRandomUint32())
+    const r = (hi << 32n) | lo
+    if (r < maxUnbiased) return r % boundBig
+  }
+}
+
+const cryptoRandomBelow = (bound: number): number => {
+  if (bound <= 1) return 0
+  if (!Number.isSafeInteger(bound)) {
+    throw new Error(`cryptoRandomBelow requires a safe integer bound, received ${String(bound)}`)
+  }
+  return Number(cryptoRandomBigBelow(BigInt(bound)))
+}
+
+/** 53-bit cryptographic uniform float in `[0, 1)`. */
+const cryptoRandomFloat = (): number => {
+  const hi = cryptoRandomUint32() >>> 5 // 27 bits
+  const lo = cryptoRandomUint32() >>> 6 // 26 bits
+  return (hi * 67108864 + lo) / 9007199254740992
+}
+
 export const DEFAULT_MAX_ENUMERATE = 10_000
 
 export const describeDistribution = (dist: AnyDistribution): DistributionManifest => ({
@@ -152,6 +200,7 @@ export const Distribution = {
       throw new Error(`Distribution.uniformInt("${id}") requires integer min <= max`)
     }
     const supportSize = max - min + 1
+    const supportBig = BigInt(max) - BigInt(min) + 1n
     const schema = Schema.Int.check(Schema.isBetween({ minimum: min, maximum: max }))
 
     return {
@@ -165,7 +214,7 @@ export const Distribution = {
         const { value, nextState } = nextIntInRange(prng, min, max)
         return { outcome: value, nextPrng: nextState }
       },
-      sampleLive: () => min + Math.floor(Math.random() * supportSize),
+      sampleLive: () => Number(BigInt(min) + cryptoRandomBigBelow(supportBig)),
       enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
         if (supportSize > maxOutcomes) return null
         const p = 1 / supportSize
@@ -184,11 +233,11 @@ export const Distribution = {
     sides: number,
     description = `Roll ${count}d${sides}`
   ): Distribution<readonly number[]> {
-    if (!Number.isInteger(count) || count <= 0) {
-      throw new Error(`Distribution.dice("${id}") requires positive integer count`)
+    if (!Number.isSafeInteger(count) || count <= 0) {
+      throw new Error(`Distribution.dice("${id}") requires positive safe integer count`)
     }
-    if (!Number.isInteger(sides) || sides < 2) {
-      throw new Error(`Distribution.dice("${id}") requires integer sides >= 2`)
+    if (!Number.isSafeInteger(sides) || sides < 2) {
+      throw new Error(`Distribution.dice("${id}") requires safe integer sides >= 2`)
     }
     const rawSupport = Math.pow(sides, count)
     const exactSupportSize = Number.isSafeInteger(rawSupport) ? rawSupport : null
@@ -218,7 +267,7 @@ export const Distribution = {
       sampleLive: () => {
         const rolls: number[] = []
         for (let i = 0; i < count; i++) {
-          rolls.push(1 + Math.floor(Math.random() * sides))
+          rolls.push(1 + cryptoRandomBelow(sides))
         }
         return rolls
       },
@@ -264,7 +313,7 @@ export const Distribution = {
         const { value, nextState } = nextFloat(prng)
         return { outcome: value < probability, nextPrng: nextState }
       },
-      sampleLive: () => Math.random() < probability,
+      sampleLive: () => cryptoRandomFloat() < probability,
       enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
         if (maxOutcomes < 2) return null
         return [
@@ -321,7 +370,7 @@ export const Distribution = {
         const { value, nextState } = nextFloat(prng)
         return { outcome: pickByUnit(value), nextPrng: nextState }
       },
-      sampleLive: () => pickByUnit(Math.random()),
+      sampleLive: () => pickByUnit(cryptoRandomFloat()),
       enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
         if (entries.length > maxOutcomes) return null
         return entries.map((e) => ({
@@ -360,8 +409,8 @@ export const Distribution = {
         return { outcome: [l.outcome, r.outcome] as const, nextPrng: r.nextPrng }
       },
       sampleLive: () => {
-        const lo = left.sampleLive ? left.sampleLive() : left.sample(createPrngState(Math.floor(Math.random() * 0xffffffff))).outcome
-        const ro = right.sampleLive ? right.sampleLive() : right.sample(createPrngState(Math.floor(Math.random() * 0xffffffff))).outcome
+        const lo = left.sampleLive ? left.sampleLive() : left.sample(createPrngState(cryptoRandomUint32())).outcome
+        const ro = right.sampleLive ? right.sampleLive() : right.sample(createPrngState(cryptoRandomUint32())).outcome
         return [lo, ro] as const
       },
       enumerate: (maxOutcomes = DEFAULT_MAX_ENUMERATE) => {
@@ -477,7 +526,7 @@ export const Distribution = {
       sampleLive: () => {
         const arr = items.slice()
         for (let i = arr.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1))
+          const j = cryptoRandomBelow(i + 1)
           const tmp = arr[i]!
           arr[i] = arr[j]!
           arr[j] = tmp
@@ -587,8 +636,8 @@ export class ChanceService extends Context.Service<
   )
 
   /**
-   * Live randomness via `Math.random()` while still recording exact outcomes
-   * so any live game can be replayed deterministically via `ChanceService.replay`.
+   * Cryptographically secure live randomness (`crypto.getRandomValues`) while still recording
+   * exact outcomes so any live game can be replayed deterministically via `ChanceService.replay`.
    */
   static readonly live = Layer.succeed(
     ChanceService,
@@ -602,7 +651,7 @@ export class ChanceService extends Context.Service<
           const outcome = distribution.sampleLive
             ? distribution.sampleLive()
             : distribution.sample(
-                createPrngState(Math.floor(Math.random() * 0x100000000))
+                createPrngState(cryptoRandomUint32())
               ).outcome
           const encodedOutcome = yield* Effect.try({
             try: () => Schema.encodeSync(distribution.schema)(outcome),

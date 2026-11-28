@@ -3232,7 +3232,12 @@ export const replayGame = <S>(
           }
 
       let currentSnapshot = initResult.snapshot
-      const allEvents: GameEvent[] = [...initResult.events]
+      const allEvents: GameEvent[] = [
+        ...(log.baselineEvents
+          ? (cloneStrictJson(log.baselineEvents as unknown as Json) as unknown as readonly GameEvent[])
+          : []),
+        ...initResult.events
+      ]
       const allChance: ChanceRecord[] = [...initResult.chanceRecords]
 
       // Verify causal entry alignment step-by-step

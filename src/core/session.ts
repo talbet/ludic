@@ -3,6 +3,7 @@ import type { ChanceService } from "../probability/index.js"
 import type { GameDefinition } from "./definition.js"
 import {
   ActionSchemaError,
+  StaleRevisionError,
   type GameError,
   type SnapshotDecodeError,
   type SnapshotVersionMismatchError
@@ -29,8 +30,74 @@ import type {
   ReplayLog,
   Snapshot,
   TransitionResult,
+  Viewer,
   WithdrawInput
 } from "./types.js"
+
+export interface SessionRevisionCheck {
+  readonly viewer: Viewer
+  readonly revision: number
+}
+
+export interface SessionMutationOptions extends AdvanceOptions {
+  readonly expectedViewerRevision?: SessionRevisionCheck
+  /**
+   * When true for `triggerDeadline`, idempotency deduplication matches by `windowId`
+   * rather than exact server-clock `observedAtMs`, so retries after the server clock
+   * advances deduplicate cleanly while mismatched `windowId` still fails (S4).
+   */
+  readonly serverDerivedClock?: boolean
+}
+
+export const matchesStoredDeadlineAck = (
+  storedFingerprint: string,
+  expectedFingerprint: string,
+  windowId: string,
+  serverDerivedClock?: boolean
+): boolean => {
+  if (storedFingerprint === expectedFingerprint) return true
+  if (!serverDerivedClock) return false
+  try {
+    const parsed = JSON.parse(storedFingerprint) as Record<string, unknown>
+    return parsed["kind"] === "Deadline" && parsed["windowId"] === windowId
+  } catch {
+    return false
+  }
+}
+
+export interface RestoreSnapshotOptions {
+  readonly events?: readonly GameEvent[]
+}
+
+export const assertExpectedViewerRevision = <S>(
+  snapshot: Snapshot<S>,
+  check: SessionRevisionCheck | undefined,
+  actionId: string
+): Effect.Effect<void, ActionSchemaError | StaleRevisionError> =>
+  Effect.suspend((): Effect.Effect<void, ActionSchemaError | StaleRevisionError> => {
+    if (!check) return Effect.void
+    if (!Number.isSafeInteger(check.revision) || check.revision < 0) {
+      return Effect.fail(
+        new ActionSchemaError({
+          actionId,
+          message: "expectedRevision must be a non-negative integer"
+        })
+      )
+    }
+    const visibleRevision =
+      check.viewer._tag === "Privileged"
+        ? snapshot.revision
+        : Math.max(0, snapshot.revision - (snapshot.privateSteps ?? 0))
+    if (visibleRevision !== check.revision) {
+      return Effect.fail(
+        new StaleRevisionError({
+          expectedRevision: check.revision,
+          actualRevision: visibleRevision
+        })
+      )
+    }
+    return Effect.void
+  })
 
 export interface CommandAcknowledgement<S> {
   readonly commandId: string
@@ -54,6 +121,7 @@ interface SessionState<S> {
   readonly timelineId: string
   readonly snapshot: Snapshot<S>
   readonly events: readonly GameEvent[]
+  readonly baselineEvents: readonly GameEvent[]
   readonly initialSnapshot: Json
   readonly advanceInitial: boolean
   readonly initialBudget?: number
@@ -120,22 +188,27 @@ export interface GameSession<S, Obs = S> {
   readonly getReplayLog: () => Effect.Effect<ReplayLog>
   readonly submit: (
     command: Command,
-    options?: AdvanceOptions
+    options?: SessionMutationOptions
   ) => Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService>
   readonly triggerDeadline: (
     input: DeadlineInput,
-    options?: AdvanceOptions
+    options?: SessionMutationOptions
   ) => Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService>
   readonly withdraw: (
-    input: WithdrawInput
+    input: WithdrawInput,
+    options?: { readonly expectedViewerRevision?: SessionRevisionCheck }
   ) => Effect.Effect<CommandAcknowledgement<S>, GameError>
   readonly exportSnapshot: () => Effect.Effect<string, SnapshotDecodeError>
   readonly restoreSnapshot: (
-    serialized: string | Json
+    serialized: string | Json,
+    options?: RestoreSnapshotOptions
   ) => Effect.Effect<Snapshot<S>, SnapshotDecodeError | SnapshotVersionMismatchError>
   readonly onTimelineRestored?: (
     listener: (timelineId: string) => unknown
   ) => () => void
+  readonly peekAcknowledgement?: (
+    ackKey: string
+  ) => Effect.Effect<string | null>
   readonly eventStream: () => Stream.Stream<GameEvent>
 }
 
@@ -158,6 +231,7 @@ export const createSession = <S, Obs = S>(
       timelineId: generateTimelineId(),
       snapshot: initResult.snapshot,
       events: initResult.events,
+      baselineEvents: [],
       initialSnapshot: encodedInitialSnapshot,
       advanceInitial: true,
       ...(options.budget !== undefined ? { initialBudget: options.budget } : {}),
@@ -190,6 +264,7 @@ export const createSession = <S, Obs = S>(
             gameVersion: game.version,
             initialSnapshot: s.initialSnapshot,
             advanceInitial: s.advanceInitial,
+            ...(s.baselineEvents.length > 0 ? { baselineEvents: s.baselineEvents } : {}),
             ...(s.initialBudget !== undefined ? { initialBudget: s.initialBudget } : {}),
             ...(Object.keys(s.stepBudgets).length > 0
               ? { stepBudgets: s.stepBudgets }
@@ -203,7 +278,7 @@ export const createSession = <S, Obs = S>(
 
     const submit = (
       rawCommand: Command,
-      advanceOptions?: AdvanceOptions
+      advanceOptions?: SessionMutationOptions
     ): Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService> =>
       mutex.withPermits(1)(
         Effect.gen(function* () {
@@ -243,6 +318,12 @@ export const createSession = <S, Obs = S>(
               result: existing.result
             }
           }
+
+          yield* assertExpectedViewerRevision(
+            current.snapshot,
+            advanceOptions?.expectedViewerRevision,
+            command.actionId
+          )
 
           const transition = yield* submitCommand(
             game,
@@ -290,7 +371,7 @@ export const createSession = <S, Obs = S>(
 
     const triggerDeadlineFn = (
       rawInput: DeadlineInput,
-      advanceOptions?: AdvanceOptions
+      advanceOptions?: SessionMutationOptions
     ): Effect.Effect<CommandAcknowledgement<S>, GameError, ChanceService> =>
       mutex.withPermits(1)(
         Effect.gen(function* () {
@@ -306,7 +387,14 @@ export const createSession = <S, Obs = S>(
 
           if (Object.hasOwn(current.acknowledgements, ackKey)) {
             const existing = current.acknowledgements[ackKey]!
-            if (existing.requestFingerprint !== fingerprint) {
+            if (
+              !matchesStoredDeadlineAck(
+                existing.requestFingerprint,
+                fingerprint,
+                input.windowId,
+                advanceOptions?.serverDerivedClock
+              )
+            ) {
               return yield* new ActionSchemaError({
                 actionId: "triggerDeadline",
                 message: `Deadline ID "${input.id}" was already used with different parameters`
@@ -318,6 +406,12 @@ export const createSession = <S, Obs = S>(
               result: existing.result
             }
           }
+
+          yield* assertExpectedViewerRevision(
+            current.snapshot,
+            advanceOptions?.expectedViewerRevision,
+            "triggerDeadline"
+          )
 
           const transition = yield* triggerDeadline(
             game,
@@ -363,7 +457,8 @@ export const createSession = <S, Obs = S>(
       )
 
     const withdrawFn = (
-      rawInput: WithdrawInput
+      rawInput: WithdrawInput,
+      withdrawOptions?: { readonly expectedViewerRevision?: SessionRevisionCheck }
     ): Effect.Effect<CommandAcknowledgement<S>, GameError> =>
       mutex.withPermits(1)(
         Effect.gen(function* () {
@@ -391,6 +486,12 @@ export const createSession = <S, Obs = S>(
               result: existing.result
             }
           }
+
+          yield* assertExpectedViewerRevision(
+            current.snapshot,
+            withdrawOptions?.expectedViewerRevision,
+            "withdrawSubmission"
+          )
 
           const transition = yield* withdrawSubmission(
             game,
@@ -428,7 +529,10 @@ export const createSession = <S, Obs = S>(
         Effect.flatMap((snap) => serializeSnapshot(game, snap))
       )
 
-    const restoreSnapshot = (serialized: string | Json) =>
+    const restoreSnapshot = (
+      serialized: string | Json,
+      restoreOptions?: RestoreSnapshotOptions
+    ) =>
       Effect.gen(function* () {
         let committedTimelineId: string | null = null
 
@@ -450,13 +554,17 @@ export const createSession = <S, Obs = S>(
             Effect.gen(function* () {
               const restored = yield* deserializeSnapshot(game, serialized)
               const encodedRestored = yield* encodeSnapshot(game, restored)
+              const restoredEvents: readonly GameEvent[] = restoreOptions?.events
+                ? (cloneStrictJson(restoreOptions.events as unknown as Json) as unknown as readonly GameEvent[])
+                : []
               const nextTimelineId = generateTimelineId()
               yield* Effect.uninterruptible(
                 Effect.gen(function* () {
                   yield* Ref.set(stateRef, {
                     timelineId: nextTimelineId,
                     snapshot: restored,
-                    events: [],
+                    events: restoredEvents,
+                    baselineEvents: restoredEvents,
                     initialSnapshot: encodedRestored,
                     advanceInitial: false,
                     stepBudgets: {},
@@ -484,6 +592,15 @@ export const createSession = <S, Obs = S>(
       }
     }
 
+    const peekAcknowledgement = (ackKey: string): Effect.Effect<string | null> =>
+      Ref.get(stateRef).pipe(
+        Effect.map((s) =>
+          Object.hasOwn(s.acknowledgements, ackKey)
+            ? s.acknowledgements[ackKey]!.requestFingerprint
+            : null
+        )
+      )
+
     const eventStream = (): Stream.Stream<GameEvent> =>
       Stream.fromPubSub(pubsub)
 
@@ -499,6 +616,7 @@ export const createSession = <S, Obs = S>(
       exportSnapshot,
       restoreSnapshot,
       onTimelineRestored,
+      peekAcknowledgement,
       eventStream
     }
   })

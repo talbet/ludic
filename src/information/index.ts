@@ -266,6 +266,10 @@ export const sanitizeErrorForViewer = <S, Obs>(
       PersistenceError: () => ({
         code: "PersistenceError",
         message: "Session persistence operation failed"
+      }),
+      StaleRevisionError: (e) => ({
+        code: "StaleRevisionError",
+        message: `Command targets stale revision ${e.expectedRevision} (current visible revision is ${e.actualRevision})`
       })
     })
   )

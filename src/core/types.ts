@@ -246,6 +246,7 @@ export const ReplayLogSchema = Schema.Struct({
   gameVersion: Schema.String,
   initialSnapshot: Schema.Json,
   advanceInitial: Schema.Boolean,
+  baselineEvents: Schema.optionalKey(Schema.Array(GameEventSchema)),
   initialBudget: Schema.optionalKey(Schema.Int),
   stepBudgets: Schema.optionalKey(Schema.Record(Schema.String, Schema.Int)),
   entries: Schema.Array(ReplayEntrySchema)
