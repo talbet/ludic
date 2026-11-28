@@ -245,3 +245,61 @@ export const ReplayLogSchema = Schema.Struct({
 })
 
 export type ReplayLog = typeof ReplayLogSchema["Type"]
+
+/**
+ * Recursively validates and deep-clones a strict JSON value.
+ * Rejects non-finite numbers (`NaN`, `Infinity`), `undefined`, sparse array holes,
+ * circular references, and non-plain objects while preserving own `"__proto__"` keys.
+ */
+export const cloneStrictJson = (
+  value: unknown,
+  seen: Set<object> = new Set()
+): Json => {
+  if (value === null) return null
+  switch (typeof value) {
+    case "boolean":
+    case "string":
+      return value
+    case "number":
+      if (!Number.isFinite(value)) {
+        throw new Error(`Non-finite number (${String(value)}) is not valid JSON`)
+      }
+      return value
+    case "object": {
+      if (seen.has(value)) {
+        throw new Error("Circular reference is not valid JSON")
+      }
+      seen.add(value)
+      try {
+        if (Array.isArray(value)) {
+          const out: Json[] = new Array(value.length)
+          for (let i = 0; i < value.length; i++) {
+            if (!(i in value)) {
+              throw new Error(`Sparse array hole at index ${i} is not valid JSON`)
+            }
+            out[i] = cloneStrictJson(value[i], seen)
+          }
+          return out
+        }
+        const proto = Object.getPrototypeOf(value)
+        if (proto !== Object.prototype && proto !== null) {
+          throw new Error("Non-plain object is not valid JSON")
+        }
+        const out: Record<string, Json> = {}
+        for (const key of Object.keys(value)) {
+          Object.defineProperty(out, key, {
+            value: cloneStrictJson((value as Record<string, unknown>)[key], seen),
+            writable: true,
+            enumerable: true,
+            configurable: true
+          })
+        }
+        return out
+      } finally {
+        seen.delete(value)
+      }
+    }
+    default:
+      throw new Error(`Value of type "${typeof value}" is not valid JSON`)
+  }
+}

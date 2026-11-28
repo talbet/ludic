@@ -162,6 +162,24 @@ export class DeadlineNotReachedError extends Schema.TaggedError<DeadlineNotReach
   }
 ) {}
 
+export class TriggerBudgetExceededError extends Schema.TaggedError<TriggerBudgetExceededError>()(
+  "TriggerBudgetExceededError",
+  {
+    limit: Schema.Int,
+    lastEventType: Schema.String,
+    processedEvents: Schema.Int,
+    message: Schema.String
+  }
+) {}
+
+export class NestedSimulationError extends Schema.TaggedError<NestedSimulationError>()(
+  "NestedSimulationError",
+  {
+    simulationId: Schema.String,
+    message: Schema.String
+  }
+) {}
+
 export type GameError =
   | InvalidFlowProgramError
   | SnapshotVersionMismatchError
@@ -183,3 +201,5 @@ export type GameError =
   | WithdrawalNotAllowedError
   | DeadlineNotConfiguredError
   | DeadlineNotReachedError
+  | TriggerBudgetExceededError
+  | NestedSimulationError

@@ -250,6 +250,14 @@ export const sanitizeErrorForViewer = <S, Obs>(
       DeadlineNotReachedError: () => ({
         code: "DeadlineNotReachedError",
         message: "Deadline has not yet been reached"
+      }),
+      TriggerBudgetExceededError: () => ({
+        code: "TriggerBudgetExceededError",
+        message: "Automated trigger resolution exceeded its execution budget"
+      }),
+      NestedSimulationError: () => ({
+        code: "NestedSimulationError",
+        message: "Nested simulation failed to complete"
       })
     })
   )
