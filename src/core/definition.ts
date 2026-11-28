@@ -204,6 +204,299 @@ export interface ChanceHandlerSpec<S, A = any> {
   ) => { readonly world: S; readonly events?: readonly DomainEventInput[] }
 }
 
+export interface ParallelBranchOutcome<S> {
+  readonly branchId: string
+  readonly world: S
+  readonly events: readonly GameEvent[]
+}
+
+export type MergeOutcome<S> =
+  | {
+      readonly ok: true
+      readonly world: S
+      readonly events?: readonly DomainEventInput[]
+    }
+  | {
+      readonly ok: false
+      readonly conflictingBranches: readonly string[]
+      readonly reason: string
+    }
+
+export interface MergeContext<S = unknown> {
+  readonly baseEncoded: Json
+  readonly branchEncoded: Readonly<Record<string, Json>>
+  readonly encodeWorld?: (world: S) => Json
+}
+
+export interface MergePolicySpec<S> {
+  readonly id: string
+  readonly description: string
+  readonly source?: RuleSource
+  readonly merge: (
+    baseWorld: S,
+    branches: readonly ParallelBranchOutcome<S>[],
+    context?: MergeContext<S>
+  ) => MergeOutcome<S>
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false
+  }
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+const deepValueEquals = (a: unknown, b: unknown): boolean => {
+  if (Object.is(a, b)) return true
+  if (a === null || b === null || typeof a !== typeof b) return false
+  if (a instanceof Date && b instanceof Date) {
+    return Object.is(a.getTime(), b.getTime())
+  }
+  if (a instanceof RegExp && b instanceof RegExp) {
+    return a.source === b.source && a.flags === b.flags
+  }
+  if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+    if (a.byteLength !== b.byteLength) return false
+    const av = new Uint8Array(a.buffer, a.byteOffset, a.byteLength)
+    const bv = new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
+    for (let i = 0; i < av.length; i++) {
+      if (av[i] !== bv[i]) return false
+    }
+    return true
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!deepValueEquals(a[i], b[i])) return false
+    }
+    return true
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const aKeys = Object.keys(a).filter((k) => a[k] !== undefined)
+    const bKeys = Object.keys(b).filter((k) => b[k] !== undefined)
+    if (aKeys.length !== bKeys.length) return false
+    for (const k of aKeys) {
+      if (!Object.hasOwn(b, k) || !deepValueEquals(a[k], b[k])) return false
+    }
+    return true
+  }
+  return false
+}
+
+const fieldChangedBetween = <S>(
+  key: string,
+  baseWorld: Record<string, unknown>,
+  branchWorld: Record<string, unknown>,
+  baseEncoded: Json | null,
+  encodeWorld?: (world: S) => Json
+): { readonly changed: boolean; readonly branchHas: boolean } => {
+  const baseHas = Object.hasOwn(baseWorld, key) && baseWorld[key] !== undefined
+  const branchHas = Object.hasOwn(branchWorld, key) && branchWorld[key] !== undefined
+
+  // Prefer codec-backed single-field probe comparison so renamed keys (e.g. Schema.encodeKeys)
+  // AND codec-backed types (DateFromString, BigInt, custom classes) are detected accurately (S18, S26).
+  if (encodeWorld && baseEncoded !== null) {
+    try {
+      const probe: Record<string, unknown> = { ...baseWorld }
+      if (branchHas) {
+        probe[key] = branchWorld[key]
+      } else {
+        delete probe[key]
+      }
+      const probeEncoded = encodeWorld(probe as S)
+      return {
+        changed: !deepValueEquals(baseEncoded, probeEncoded),
+        branchHas
+      }
+    } catch {
+      // Single-field probe failed a cross-field refinement: NEVER read decoded key names out of
+      // the encoded JSON (which may have renamed/swapped keys, S34). Fall back to decoded comparison.
+    }
+  }
+
+  const changed =
+    baseHas !== branchHas ||
+    (baseHas && !deepValueEquals(baseWorld[key], branchWorld[key]))
+  return { changed, branchHas }
+}
+
+export const MergePolicy = {
+  /**
+   * Merges parallel branches whose top-level world modifications are strictly disjoint.
+   * Fails with a conflict if two or more branches modify the same top-level field.
+   * Compares schema-encoded field values when merge context is available so codec-backed
+   * types (such as `Schema.DateFromString` or `BigInt`) and renamed keys are tracked accurately.
+   */
+  disjointFields: <S extends Record<string, any>>(options: {
+    readonly id: string
+    readonly description: string
+    readonly source?: RuleSource
+  }): MergePolicySpec<S> => ({
+    id: options.id,
+    description: options.description,
+    ...(options.source ? { source: options.source } : {}),
+    merge: (baseWorld, branches, context) => {
+      if (!isPlainObject(baseWorld)) {
+        return {
+          ok: false,
+          conflictingBranches: branches.map((b) => b.branchId),
+          reason: "disjointFields merge requires a plain object world"
+        }
+      }
+      const baseEnc = context ? context.baseEncoded : null
+      const merged: Record<string, unknown> = { ...baseWorld }
+      const fieldWriters = new Map<string, string[]>()
+
+      for (const branch of branches) {
+        if (!isPlainObject(branch.world)) {
+          return {
+            ok: false,
+            conflictingBranches: [branch.branchId],
+            reason: `Branch "${branch.branchId}" produced a non-object world`
+          }
+        }
+        const rawBranchEnc =
+          context && Object.hasOwn(context.branchEncoded, branch.branchId)
+            ? context.branchEncoded[branch.branchId]!
+            : null
+        const branchEncodedChanged =
+          baseEnc !== null &&
+          rawBranchEnc !== null &&
+          !deepValueEquals(baseEnc, rawBranchEnc)
+        if (baseEnc !== null && rawBranchEnc !== null && !branchEncodedChanged) {
+          continue
+        }
+
+        let detectedFieldChanges = 0
+        const allKeys = new Set([
+          ...Object.keys(baseWorld),
+          ...Object.keys(branch.world)
+        ])
+        for (const key of allKeys) {
+          const { changed, branchHas } = fieldChangedBetween(
+            key,
+            baseWorld,
+            branch.world,
+            baseEnc,
+            context?.encodeWorld
+          )
+          if (!changed) continue
+          detectedFieldChanges++
+
+          const writers = fieldWriters.get(key) ?? []
+          writers.push(branch.branchId)
+          fieldWriters.set(key, writers)
+
+          if (writers.length > 1) {
+            return {
+              ok: false,
+              conflictingBranches: [...writers],
+              reason: `Parallel branches ${writers.map((w) => `"${w}"`).join(", ")} both modified field "${key}"`
+            }
+          }
+
+          if (branchHas) {
+            merged[key] = branch.world[key]
+          } else {
+            delete merged[key]
+          }
+        }
+
+        // Never silently discard an encoded branch mutation when no decoded field mapping matched (S34)
+        if (branchEncodedChanged && detectedFieldChanges === 0) {
+          return {
+            ok: false,
+            conflictingBranches: [branch.branchId],
+            reason: `Branch "${branch.branchId}" modified encoded world state that could not be mapped to decoded top-level fields; use MergePolicy.custom`
+          }
+        }
+      }
+
+      return { ok: true, world: merged as S }
+    }
+  }),
+
+  /**
+   * Merges parallel branches by applying changed top-level fields in declared branch order
+   * (later branches overwrite earlier branches on overlapping fields).
+   */
+  byBranchOrder: <S extends Record<string, any>>(options: {
+    readonly id: string
+    readonly description: string
+    readonly source?: RuleSource
+  }): MergePolicySpec<S> => ({
+    id: options.id,
+    description: options.description,
+    ...(options.source ? { source: options.source } : {}),
+    merge: (baseWorld, branches, context) => {
+      if (!isPlainObject(baseWorld)) {
+        return {
+          ok: false,
+          conflictingBranches: branches.map((b) => b.branchId),
+          reason: "byBranchOrder merge requires a plain object world"
+        }
+      }
+      const baseEnc = context ? context.baseEncoded : null
+      const merged: Record<string, unknown> = { ...baseWorld }
+      for (const branch of branches) {
+        if (!isPlainObject(branch.world)) {
+          return {
+            ok: false,
+            conflictingBranches: [branch.branchId],
+            reason: `Branch "${branch.branchId}" produced a non-object world`
+          }
+        }
+        const rawBranchEnc =
+          context && Object.hasOwn(context.branchEncoded, branch.branchId)
+            ? context.branchEncoded[branch.branchId]!
+            : null
+        const branchEncodedChanged =
+          baseEnc !== null &&
+          rawBranchEnc !== null &&
+          !deepValueEquals(baseEnc, rawBranchEnc)
+        if (baseEnc !== null && rawBranchEnc !== null && !branchEncodedChanged) {
+          continue
+        }
+
+        let detectedFieldChanges = 0
+        const allKeys = new Set([
+          ...Object.keys(baseWorld),
+          ...Object.keys(branch.world)
+        ])
+        for (const key of allKeys) {
+          const { changed, branchHas } = fieldChangedBetween(
+            key,
+            baseWorld,
+            branch.world,
+            baseEnc,
+            context?.encodeWorld
+          )
+          if (!changed) continue
+          detectedFieldChanges++
+          if (branchHas) {
+            merged[key] = branch.world[key]
+          } else {
+            delete merged[key]
+          }
+        }
+
+        if (branchEncodedChanged && detectedFieldChanges === 0) {
+          return {
+            ok: false,
+            conflictingBranches: [branch.branchId],
+            reason: `Branch "${branch.branchId}" modified encoded world state that could not be mapped to decoded top-level fields; use MergePolicy.custom`
+          }
+        }
+      }
+      return { ok: true, world: merged as S }
+    }
+  }),
+
+  /** Declares a custom domain-specific merge policy for `Flow.parallel`. */
+  custom: <S>(spec: MergePolicySpec<S>): MergePolicySpec<S> => spec
+} as const
+
 export interface SafeErrorView {
   readonly code: string
   readonly message: string
@@ -231,6 +524,7 @@ export interface GameDefinitionInput<S, Obs = S> {
   readonly distributions?: readonly AnyDistribution[]
   readonly chanceHandlers?: readonly ChanceHandlerSpec<S, any>[]
   readonly simulations?: readonly SimulationSpec<S, any, any>[]
+  readonly merges?: readonly MergePolicySpec<S>[]
   readonly producers?: readonly MechanicProducerSpec[]
   readonly eventHandlers?: readonly EventHandler<S>[]
   readonly replacements?: readonly ReplacementRule<S>[]
@@ -259,6 +553,7 @@ export interface GameDefinition<S, Obs = S> {
   readonly distributions: Readonly<Record<string, AnyDistribution>>
   readonly chanceHandlers: Readonly<Record<string, ChanceHandlerSpec<S, any>>>
   readonly simulations: Readonly<Record<string, SimulationSpec<S, any, any>>>
+  readonly merges: Readonly<Record<string, MergePolicySpec<S>>>
   readonly producers: readonly MechanicProducerSpec[]
   readonly eventHandlers: readonly EventHandler<S>[]
   readonly replacements: readonly ReplacementRule<S>[]
@@ -317,6 +612,7 @@ export const defineGame = <S, Obs = S>(
     const distributions = yield* indexById("distribution", input.distributions)
     const chanceHandlers = yield* indexById("chanceHandler", input.chanceHandlers)
     const simulations = yield* indexById("simulation", input.simulations)
+    const merges = yield* indexById("merge", input.merges)
     // Validate unique IDs for declared triggers, replacements, event handlers, and producers
     yield* indexById("producer", input.producers)
     yield* indexById("eventHandler", input.eventHandlers)
@@ -417,6 +713,42 @@ export const defineGame = <S, Obs = S>(
             })
           }
           break
+        case "Tick":
+          if (!Number.isFinite(instr.amount) || instr.amount <= 0) {
+            return yield* new InvalidFlowProgramError({
+              message: `Instruction "${instr.id}" requires a positive finite tick amount`
+            })
+          }
+          break
+        case "Interrupt":
+          if (instr.predicateId !== null && !Object.hasOwn(predicates, instr.predicateId)) {
+            return yield* new InvalidFlowProgramError({
+              message: `Instruction "${instr.id}" references unknown predicate "${instr.predicateId}"`
+            })
+          }
+          if (!Object.hasOwn(decisions, instr.specId)) {
+            return yield* new InvalidFlowProgramError({
+              message: `Instruction "${instr.id}" references unknown decision "${instr.specId}"`
+            })
+          }
+          if (!Object.hasOwn(predicates, instr.cancelledPredicateId)) {
+            return yield* new InvalidFlowProgramError({
+              message: `Instruction "${instr.id}" references unknown cancelledPredicateId "${instr.cancelledPredicateId}"`
+            })
+          }
+          break
+        case "Parallel":
+          if (instr.branches.length < 2) {
+            return yield* new InvalidFlowProgramError({
+              message: `Instruction "${instr.id}" requires at least 2 parallel branches`
+            })
+          }
+          if (!Object.hasOwn(merges, instr.mergeId)) {
+            return yield* new InvalidFlowProgramError({
+              message: `Instruction "${instr.id}" references unknown merge policy "${instr.mergeId}"`
+            })
+          }
+          break
         case "Chance":
           if (!Object.hasOwn(distributions, instr.distributionId)) {
             return yield* new InvalidFlowProgramError({
@@ -450,6 +782,7 @@ export const defineGame = <S, Obs = S>(
       distributions,
       chanceHandlers,
       simulations,
+      merges,
       producers: [...(input.producers ?? [])],
       eventHandlers: [...(input.eventHandlers ?? [])],
       replacements: [...(input.replacements ?? [])],
@@ -472,6 +805,7 @@ export interface RuleReference {
     | "transition"
     | "chanceHandler"
     | "simulation"
+    | "merge"
     | "trigger"
     | "replacement"
     | "eventHandler"
@@ -513,6 +847,11 @@ export interface GameManifest {
     readonly childGameVersion: string
     readonly source?: RuleSource
   }[]
+  readonly merges: readonly {
+    readonly id: string
+    readonly description: string
+    readonly source?: RuleSource
+  }[]
   readonly distributions: readonly DistributionManifest[]
   readonly dependencyGraph: MechanicDependencyGraph
   readonly rules: readonly RuleReference[]
@@ -543,6 +882,7 @@ export const inspectGame = <S, Obs>(game: GameDefinition<S, Obs>): GameManifest 
   collect("transition", Object.values(game.transitions))
   collect("chanceHandler", Object.values(game.chanceHandlers))
   collect("simulation", Object.values(game.simulations))
+  collect("merge", Object.values(game.merges))
   collect("eventHandler", game.eventHandlers)
   collect("replacement", game.replacements)
   collect("trigger", game.triggers)
@@ -586,6 +926,11 @@ export const inspectGame = <S, Obs>(game: GameDefinition<S, Obs>): GameManifest 
       childGameId: s.childGame.id,
       childGameVersion: s.childGame.version,
       ...(s.source ? { source: s.source } : {})
+    })),
+    merges: Object.values(game.merges).map((m) => ({
+      id: m.id,
+      description: m.description,
+      ...(m.source ? { source: m.source } : {})
     })),
     distributions: Object.values(game.distributions).map(describeDistribution),
     dependencyGraph,
@@ -634,6 +979,14 @@ export const projectGameSummary = <S, Obs>(game: GameDefinition<S, Obs>): string
         (s) =>
           `  - ${s.id} -> ${s.childGameId} v${s.childGameVersion}: ${s.description}`
       )
+    )
+  }
+
+  if (manifest.merges.length > 0) {
+    lines.push(
+      "",
+      "MERGES",
+      ...manifest.merges.map((m) => `  - ${m.id}: ${m.description}`)
     )
   }
 

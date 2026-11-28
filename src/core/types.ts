@@ -60,7 +60,8 @@ export const DecisionWindowSchema = Schema.Struct({
   revisionPolicy: Schema.optional(RevisionPolicySchema),
   deadlineAtMs: Schema.optional(Schema.NullOr(Schema.Int)),
   submissions: Schema.optional(Schema.Record(Schema.String, WindowSubmissionSchema)),
-  nextSubmissionOrder: Schema.optional(Schema.Int)
+  nextSubmissionOrder: Schema.optional(Schema.Int),
+  parallelBranchId: Schema.optionalKey(Schema.String)
 })
 
 export type DecisionWindow = typeof DecisionWindowSchema["Type"]
@@ -159,6 +160,8 @@ export interface Snapshot<S> {
   readonly gameVersion: string
   readonly revision: number
   readonly logicalTime: number
+  readonly virtualTime?: number
+  readonly publicVirtualTime?: number | null
   readonly status: SnapshotStatus
   readonly world: S
   readonly frames: readonly Frame[]
@@ -178,6 +181,8 @@ export const makeSnapshotSchema = <S>(
     gameVersion: Schema.String,
     revision: Schema.Int,
     logicalTime: Schema.Int,
+    virtualTime: Schema.optionalKey(Schema.Number),
+    publicVirtualTime: Schema.optionalKey(Schema.NullOr(Schema.Number)),
     status: SnapshotStatusSchema,
     world: worldSchema,
     frames: Schema.Array(FrameSchema),
@@ -241,6 +246,8 @@ export const ReplayLogSchema = Schema.Struct({
   gameVersion: Schema.String,
   initialSnapshot: Schema.Json,
   advanceInitial: Schema.Boolean,
+  initialBudget: Schema.optionalKey(Schema.Int),
+  stepBudgets: Schema.optionalKey(Schema.Record(Schema.String, Schema.Int)),
   entries: Schema.Array(ReplayEntrySchema)
 })
 

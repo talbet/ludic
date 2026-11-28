@@ -38,19 +38,85 @@ export interface CommandAcknowledgement<S> {
   readonly result: TransitionResult<S>
 }
 
+interface RecordedAck<S> {
+  readonly requestFingerprint: string
+  readonly result: TransitionResult<S>
+}
+
+let nextTimelineCounter = 0
+
+export const generateTimelineId = (): string => {
+  nextTimelineCounter += 1
+  return `tl-${Date.now()}-${nextTimelineCounter}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 interface SessionState<S> {
+  readonly timelineId: string
   readonly snapshot: Snapshot<S>
   readonly events: readonly GameEvent[]
   readonly initialSnapshot: Json
   readonly advanceInitial: boolean
+  readonly initialBudget?: number
+  readonly stepBudgets: Readonly<Record<string, number>>
   readonly replayEntries: readonly ReplayEntry[]
-  readonly acknowledgements: Readonly<Record<string, TransitionResult<S>>>
+  readonly acknowledgements: Readonly<Record<string, RecordedAck<S>>>
 }
+
+const canonicalJsonString = (value: unknown): string => {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJsonString).join(",")}]`
+  }
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort()
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonString(obj[k])}`).join(",")}}`
+}
+
+export const commandAckKey = (playerId: string, commandId: string): string =>
+  `Command:${JSON.stringify(playerId)}:${commandId}`
+
+export const withdrawAckKey = (playerId: string, withdrawId: string): string =>
+  `Withdraw:${JSON.stringify(playerId)}:${withdrawId}`
+
+export const deadlineAckKey = (deadlineId: string): string =>
+  `Deadline:${deadlineId}`
+
+export const commandRequestFingerprint = (command: Command): string =>
+  canonicalJsonString({
+    kind: "Command",
+    windowId: command.windowId,
+    playerId: command.playerId,
+    actionId: command.actionId,
+    payload: command.payload
+  })
+
+export const withdrawRequestFingerprint = (input: WithdrawInput): string =>
+  canonicalJsonString({
+    kind: "Withdraw",
+    windowId: input.windowId,
+    playerId: input.playerId
+  })
+
+export const deadlineRequestFingerprint = (input: DeadlineInput): string =>
+  canonicalJsonString({
+    kind: "Deadline",
+    windowId: input.windowId,
+    observedAtMs: input.observedAtMs
+  })
 
 export interface GameSession<S, Obs = S> {
   readonly game: GameDefinition<S, Obs>
   readonly getSnapshot: () => Effect.Effect<Snapshot<S>>
   readonly getEvents: () => Effect.Effect<readonly GameEvent[]>
+  readonly getCommittedState?: () => Effect.Effect<{
+    readonly timelineId: string
+    readonly snapshot: Snapshot<S>
+    readonly events: readonly GameEvent[]
+  }>
   readonly getReplayLog: () => Effect.Effect<ReplayLog>
   readonly submit: (
     command: Command,
@@ -67,6 +133,9 @@ export interface GameSession<S, Obs = S> {
   readonly restoreSnapshot: (
     serialized: string | Json
   ) => Effect.Effect<Snapshot<S>, SnapshotDecodeError | SnapshotVersionMismatchError>
+  readonly onTimelineRestored?: (
+    listener: (timelineId: string) => unknown
+  ) => () => void
   readonly eventStream: () => Stream.Stream<GameEvent>
 }
 
@@ -86,10 +155,13 @@ export const createSession = <S, Obs = S>(
     )
 
     const stateRef = yield* Ref.make<SessionState<S>>({
+      timelineId: generateTimelineId(),
       snapshot: initResult.snapshot,
       events: initResult.events,
       initialSnapshot: encodedInitialSnapshot,
       advanceInitial: true,
+      ...(options.budget !== undefined ? { initialBudget: options.budget } : {}),
+      stepBudgets: {},
       replayEntries: initialReplayEntries,
       acknowledgements: {}
     })
@@ -98,20 +170,35 @@ export const createSession = <S, Obs = S>(
     const mutex = Semaphore.makeUnsafe(1)
     // PubSub distributes already-committed events; never decides rules ordering.
     const pubsub = yield* PubSub.unbounded<GameEvent>()
+    const restoreListeners = new Set<(timelineId: string) => unknown>()
 
     const getSnapshot = () => Ref.get(stateRef).pipe(Effect.map((s) => s.snapshot))
     const getEvents = () => Ref.get(stateRef).pipe(Effect.map((s) => s.events))
+    const getCommittedState = () =>
+      Ref.get(stateRef).pipe(
+        Effect.map((s) => ({
+          timelineId: s.timelineId,
+          snapshot: s.snapshot,
+          events: s.events
+        }))
+      )
     const getReplayLog = () =>
       Ref.get(stateRef).pipe(
-        Effect.map(
-          (s): ReplayLog => ({
+        Effect.map((s): ReplayLog => {
+          const log: ReplayLog = {
             gameId: game.id,
             gameVersion: game.version,
             initialSnapshot: s.initialSnapshot,
             advanceInitial: s.advanceInitial,
+            ...(s.initialBudget !== undefined ? { initialBudget: s.initialBudget } : {}),
+            ...(Object.keys(s.stepBudgets).length > 0
+              ? { stepBudgets: s.stepBudgets }
+              : {}),
             entries: s.replayEntries
-          })
-        )
+          }
+          // Return an isolated clone so external mutation or replayGame cannot corrupt live baseline (S36)
+          return cloneStrictJson(log as unknown as Json) as unknown as ReplayLog
+        })
       )
 
     const submit = (
@@ -121,15 +208,6 @@ export const createSession = <S, Obs = S>(
       mutex.withPermits(1)(
         Effect.gen(function* () {
           const current = yield* Ref.get(stateRef)
-          const ackKey = `Command:${rawCommand.id}`
-
-          if (Object.hasOwn(current.acknowledgements, ackKey)) {
-            return {
-              commandId: rawCommand.id,
-              deduplicated: true,
-              result: current.acknowledgements[ackKey]!
-            }
-          }
 
           const clonedPayload = yield* Effect.try({
             try: () => cloneStrictJson(rawCommand.payload),
@@ -148,6 +226,24 @@ export const createSession = <S, Obs = S>(
             payload: clonedPayload
           }
 
+          const ackKey = commandAckKey(command.playerId, command.id)
+          const fingerprint = commandRequestFingerprint(command)
+
+          if (Object.hasOwn(current.acknowledgements, ackKey)) {
+            const existing = current.acknowledgements[ackKey]!
+            if (existing.requestFingerprint !== fingerprint) {
+              return yield* new ActionSchemaError({
+                actionId: command.actionId,
+                message: `Command ID "${command.id}" for player "${command.playerId}" was already used with different parameters`
+              })
+            }
+            return {
+              commandId: command.id,
+              deduplicated: true,
+              result: existing.result
+            }
+          }
+
           const transition = yield* submitCommand(
             game,
             current.snapshot,
@@ -164,14 +260,19 @@ export const createSession = <S, Obs = S>(
           ]
 
           // Commit state before publishing committed events
+          const nextStepBudgets =
+            advanceOptions?.budget !== undefined
+              ? { ...current.stepBudgets, [ackKey]: advanceOptions.budget }
+              : current.stepBudgets
           yield* Ref.set(stateRef, {
             ...current,
             snapshot: transition.snapshot,
             events: [...current.events, ...transition.events],
+            stepBudgets: nextStepBudgets,
             replayEntries: [...current.replayEntries, ...newEntries],
             acknowledgements: {
               ...current.acknowledgements,
-              [ackKey]: transition
+              [ackKey]: { requestFingerprint: fingerprint, result: transition }
             }
           })
 
@@ -194,20 +295,28 @@ export const createSession = <S, Obs = S>(
       mutex.withPermits(1)(
         Effect.gen(function* () {
           const current = yield* Ref.get(stateRef)
-          const ackKey = `Deadline:${rawInput.id}`
-
-          if (Object.hasOwn(current.acknowledgements, ackKey)) {
-            return {
-              commandId: rawInput.id,
-              deduplicated: true,
-              result: current.acknowledgements[ackKey]!
-            }
-          }
 
           const input: DeadlineInput = {
             id: rawInput.id,
             windowId: rawInput.windowId,
             observedAtMs: rawInput.observedAtMs
+          }
+          const ackKey = deadlineAckKey(input.id)
+          const fingerprint = deadlineRequestFingerprint(input)
+
+          if (Object.hasOwn(current.acknowledgements, ackKey)) {
+            const existing = current.acknowledgements[ackKey]!
+            if (existing.requestFingerprint !== fingerprint) {
+              return yield* new ActionSchemaError({
+                actionId: "triggerDeadline",
+                message: `Deadline ID "${input.id}" was already used with different parameters`
+              })
+            }
+            return {
+              commandId: input.id,
+              deduplicated: true,
+              result: existing.result
+            }
           }
 
           const transition = yield* triggerDeadline(
@@ -225,14 +334,19 @@ export const createSession = <S, Obs = S>(
             }))
           ]
 
+          const nextStepBudgets =
+            advanceOptions?.budget !== undefined
+              ? { ...current.stepBudgets, [ackKey]: advanceOptions.budget }
+              : current.stepBudgets
           yield* Ref.set(stateRef, {
             ...current,
             snapshot: transition.snapshot,
             events: [...current.events, ...transition.events],
+            stepBudgets: nextStepBudgets,
             replayEntries: [...current.replayEntries, ...newEntries],
             acknowledgements: {
               ...current.acknowledgements,
-              [ackKey]: transition
+              [ackKey]: { requestFingerprint: fingerprint, result: transition }
             }
           })
 
@@ -254,20 +368,28 @@ export const createSession = <S, Obs = S>(
       mutex.withPermits(1)(
         Effect.gen(function* () {
           const current = yield* Ref.get(stateRef)
-          const ackKey = `Withdraw:${rawInput.id}`
-
-          if (Object.hasOwn(current.acknowledgements, ackKey)) {
-            return {
-              commandId: rawInput.id,
-              deduplicated: true,
-              result: current.acknowledgements[ackKey]!
-            }
-          }
 
           const input: WithdrawInput = {
             id: rawInput.id,
             windowId: rawInput.windowId,
             playerId: rawInput.playerId
+          }
+          const ackKey = withdrawAckKey(input.playerId, input.id)
+          const fingerprint = withdrawRequestFingerprint(input)
+
+          if (Object.hasOwn(current.acknowledgements, ackKey)) {
+            const existing = current.acknowledgements[ackKey]!
+            if (existing.requestFingerprint !== fingerprint) {
+              return yield* new ActionSchemaError({
+                actionId: "withdrawSubmission",
+                message: `Withdraw ID "${input.id}" for player "${input.playerId}" was already used with different parameters`
+              })
+            }
+            return {
+              commandId: input.id,
+              deduplicated: true,
+              result: existing.result
+            }
           }
 
           const transition = yield* withdrawSubmission(
@@ -285,7 +407,7 @@ export const createSession = <S, Obs = S>(
             replayEntries: [...current.replayEntries, ...newEntries],
             acknowledgements: {
               ...current.acknowledgements,
-              [ackKey]: transition
+              [ackKey]: { requestFingerprint: fingerprint, result: transition }
             }
           })
 
@@ -307,21 +429,60 @@ export const createSession = <S, Obs = S>(
       )
 
     const restoreSnapshot = (serialized: string | Json) =>
-      mutex.withPermits(1)(
-        Effect.gen(function* () {
-          const restored = yield* deserializeSnapshot(game, serialized)
-          const encodedRestored = yield* encodeSnapshot(game, restored)
-          yield* Ref.set(stateRef, {
-            snapshot: restored,
-            events: [],
-            initialSnapshot: encodedRestored,
-            advanceInitial: false,
-            replayEntries: [],
-            acknowledgements: {}
+      Effect.gen(function* () {
+        let committedTimelineId: string | null = null
+
+        const notifyListeners = (timelineId: string) =>
+          Effect.gen(function* () {
+            for (const listener of [...restoreListeners]) {
+              yield* Effect.tryPromise({
+                try: () => Promise.resolve().then(() => listener(timelineId)),
+                catch: () => undefined
+              }).pipe(Effect.catch(() => Effect.void))
+            }
           })
-          return restored
-        })
-      )
+
+        // Release `mutex` BEFORE notifying restore listeners (via uninterruptible `Effect.ensuring`)
+        // so re-entrant callbacks calling back into the session cannot deadlock while still
+        // guaranteeing delivery if interrupted after commit (S31, S40).
+        return yield* Effect.ensuring(
+          mutex.withPermits(1)(
+            Effect.gen(function* () {
+              const restored = yield* deserializeSnapshot(game, serialized)
+              const encodedRestored = yield* encodeSnapshot(game, restored)
+              const nextTimelineId = generateTimelineId()
+              yield* Effect.uninterruptible(
+                Effect.gen(function* () {
+                  yield* Ref.set(stateRef, {
+                    timelineId: nextTimelineId,
+                    snapshot: restored,
+                    events: [],
+                    initialSnapshot: encodedRestored,
+                    advanceInitial: false,
+                    stepBudgets: {},
+                    replayEntries: [],
+                    acknowledgements: {}
+                  })
+                  committedTimelineId = nextTimelineId
+                })
+              )
+              return restored
+            })
+          ),
+          Effect.suspend(() =>
+            committedTimelineId !== null
+              ? notifyListeners(committedTimelineId)
+              : Effect.void
+          )
+        )
+      })
+
+    const onTimelineRestored = (listener: (timelineId: string) => unknown) => {
+      restoreListeners.add(listener)
+      return () => {
+        restoreListeners.delete(listener)
+      }
+    }
 
     const eventStream = (): Stream.Stream<GameEvent> =>
       Stream.fromPubSub(pubsub)
@@ -330,12 +491,14 @@ export const createSession = <S, Obs = S>(
       game,
       getSnapshot,
       getEvents,
+      getCommittedState,
       getReplayLog,
       submit,
       triggerDeadline: triggerDeadlineFn,
       withdraw: withdrawFn,
       exportSnapshot,
       restoreSnapshot,
+      onTimelineRestored,
       eventStream
     }
   })

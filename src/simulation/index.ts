@@ -285,46 +285,57 @@ const playSingleRollout = <S>(
     }
 
     while (current.status === "waiting" && decisions < options.maxDecisions) {
-      const window = current.pending[0]
-      if (!window) break
+      if (current.pending.length === 0) break
 
-      // Consult each eligible unsubmitted participant's policy (even if payload discovery is empty)
-      const subs = window.submissions ?? {}
-      const candidatePlayers =
-        window.mode === "simultaneous"
-          ? window.participants.filter((p) => !Object.hasOwn(subs, p))
-          : window.participants
-
+      // Consult each eligible unsubmitted participant across all open windows (supports Flow.parallel)
       let pickedAction: { readonly playerId: string; readonly choice: PolicyChoice } | null = null
-      for (const pid of candidatePlayers) {
-        const legal = legalActionsForPlayer(game, current, pid)
-        const policy = Object.hasOwn(options.policiesByPlayer, pid)
-          ? options.policiesByPlayer[pid]!
-          : options.defaultPolicy
-        const picked = policy.choose({
-          game,
-          snapshot: current,
-          playerId: pid,
-          legalActions: legal,
-          prng: policyPrng
-        })
-        policyPrng = picked.nextPrng
-        if (picked.choice !== null) {
-          pickedAction = { playerId: pid, choice: picked.choice }
-          break
+      for (const window of current.pending) {
+        const subs = window.submissions ?? {}
+        const candidatePlayers =
+          window.mode === "simultaneous"
+            ? window.participants.filter((p) => !Object.hasOwn(subs, p))
+            : window.participants
+
+        for (const pid of candidatePlayers) {
+          const legal = legalActionsForPlayer(game, current, pid).filter(
+            (g) => g.windowId === window.windowId
+          )
+          const policy = Object.hasOwn(options.policiesByPlayer, pid)
+            ? options.policiesByPlayer[pid]!
+            : options.defaultPolicy
+          const picked = policy.choose({
+            game,
+            snapshot: current,
+            playerId: pid,
+            legalActions: legal,
+            prng: policyPrng
+          })
+          policyPrng = picked.nextPrng
+          if (picked.choice !== null) {
+            pickedAction = { playerId: pid, choice: picked.choice }
+            break
+          }
         }
+        if (pickedAction !== null) break
       }
 
       if (pickedAction === null) {
-        if (window.deadlineAtMs !== undefined && window.deadlineAtMs !== null) {
+        const deadlineWindow = current.pending.find(
+          (w) => w.deadlineAtMs !== undefined && w.deadlineAtMs !== null
+        )
+        if (
+          deadlineWindow &&
+          deadlineWindow.deadlineAtMs !== undefined &&
+          deadlineWindow.deadlineAtMs !== null
+        ) {
           decisions++
           const dlStep = yield* triggerDeadline(
             game,
             current,
             {
               id: `sim-dl-${decisions}-${current.revision}`,
-              windowId: window.windowId,
-              observedAtMs: window.deadlineAtMs
+              windowId: deadlineWindow.windowId,
+              observedAtMs: deadlineWindow.deadlineAtMs
             },
             {
               ...(options.stepBudget !== undefined ? { budget: options.stepBudget } : {})

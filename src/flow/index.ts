@@ -43,6 +43,29 @@ export const InstructionSchema = Schema.Union([
     id: Schema.String,
     simulationId: Schema.String
   }),
+  Schema.TaggedStruct("Tick", {
+    id: Schema.String,
+    amount: Schema.Number,
+    visibility: Schema.optionalKey(Schema.Literals(["public", "privileged"]))
+  }),
+  Schema.TaggedStruct("Interrupt", {
+    id: Schema.String,
+    predicateId: Schema.NullOr(Schema.String),
+    specId: Schema.String,
+    cancelledPredicateId: Schema.String,
+    body: Schema.String,
+    onCancel: Schema.NullOr(Schema.String)
+  }),
+  Schema.TaggedStruct("Parallel", {
+    id: Schema.String,
+    branches: Schema.Array(
+      Schema.Struct({
+        branchId: Schema.String,
+        entryId: Schema.String
+      })
+    ),
+    mergeId: Schema.String
+  }),
   Schema.TaggedStruct("Complete", {
     id: Schema.String
   })
@@ -101,6 +124,27 @@ export type FlowNode =
       readonly _tag: "Simulate"
       readonly id: string
       readonly simulationId: string
+    }
+  | {
+      readonly _tag: "Tick"
+      readonly id: string
+      readonly amount: number
+      readonly visibility?: "public" | "privileged"
+    }
+  | {
+      readonly _tag: "Interrupt"
+      readonly id: string
+      readonly predicateId?: string
+      readonly specId: string
+      readonly cancelledPredicateId: string
+      readonly body: FlowNode
+      readonly onCancel?: FlowNode
+    }
+  | {
+      readonly _tag: "Parallel"
+      readonly id: string
+      readonly branches: readonly { readonly branchId: string; readonly flow: FlowNode }[]
+      readonly mergeId: string
     }
   | { readonly _tag: "Complete"; readonly id: string }
 
@@ -171,6 +215,52 @@ export const Flow = {
 
   simulate(id: string, simulationId: string): FlowNode {
     return { _tag: "Simulate", id, simulationId }
+  },
+
+  /** Advances the virtual simulation clock (`Snapshot.virtualTime`) deterministically by `amount`. */
+  tick(
+    id: string,
+    amount: number,
+    options?: { readonly visibility?: "public" | "privileged" }
+  ): FlowNode {
+    return {
+      _tag: "Tick",
+      id,
+      amount,
+      ...(options?.visibility ? { visibility: options.visibility } : {})
+    }
+  },
+
+  /**
+   * Opens a reaction/interrupt decision window before executing `body`.
+   * If `predicateId` evaluates false, skips the interrupt window and runs `body` directly.
+   * After the reaction resolves, if `cancelledPredicateId` is true, skips `body` (running `onCancel` if supplied).
+   */
+  interrupt(
+    id: string,
+    options: {
+      readonly predicateId?: string
+      readonly specId: string
+      readonly cancelledPredicateId: string
+      readonly body: FlowNode
+      readonly onCancel?: FlowNode
+    }
+  ): FlowNode {
+    return { _tag: "Interrupt", id, ...options }
+  },
+
+  /**
+   * Executes multiple independent sub-flows concurrently from a shared base world and
+   * joins them via the explicit `MergePolicySpec` named by `mergeId`.
+   */
+  parallel(
+    id: string,
+    options: {
+      readonly branches: readonly { readonly branchId: string; readonly flow: FlowNode }[]
+      readonly mergeId: string
+    }
+  ): FlowNode {
+    return { _tag: "Parallel", id, ...options }
   },
 
   complete(id: string): FlowNode {
@@ -290,6 +380,71 @@ export const compileFlow = (
               id: n.id,
               simulationId: n.simulationId
             }),
+          Tick: (n) => {
+            if (!Number.isFinite(n.amount) || n.amount <= 0) {
+              return new InvalidFlowProgramError({
+                message: `Tick instruction "${n.id}" requires a positive finite amount`
+              })
+            }
+            return register({
+              _tag: "Tick",
+              id: n.id,
+              amount: n.amount,
+              ...(n.visibility ? { visibility: n.visibility } : {})
+            })
+          },
+          Interrupt: (n) => {
+            const err = register({
+              _tag: "Interrupt",
+              id: n.id,
+              predicateId: n.predicateId ?? null,
+              specId: n.specId,
+              cancelledPredicateId: n.cancelledPredicateId,
+              body: n.body.id,
+              onCancel: n.onCancel ? n.onCancel.id : null
+            })
+            if (err) return err
+            const bodyErr = visit(n.body)
+            if (bodyErr) return bodyErr
+            if (n.onCancel) return visit(n.onCancel)
+            return null
+          },
+          Parallel: (n) => {
+            if (n.branches.length < 2) {
+              return new InvalidFlowProgramError({
+                message: `Parallel instruction "${n.id}" requires at least 2 branches`
+              })
+            }
+            const seenBranches = new Set<string>()
+            for (const b of n.branches) {
+              if (b.branchId.trim().length === 0) {
+                return new InvalidFlowProgramError({
+                  message: `Parallel instruction "${n.id}" has an empty branchId`
+                })
+              }
+              if (seenBranches.has(b.branchId)) {
+                return new InvalidFlowProgramError({
+                  message: `Parallel instruction "${n.id}" has duplicate branchId "${b.branchId}"`
+                })
+              }
+              seenBranches.add(b.branchId)
+            }
+            const err = register({
+              _tag: "Parallel",
+              id: n.id,
+              branches: n.branches.map((b) => ({
+                branchId: b.branchId,
+                entryId: b.flow.id
+              })),
+              mergeId: n.mergeId
+            })
+            if (err) return err
+            for (const b of n.branches) {
+              const bErr = visit(b.flow)
+              if (bErr) return bErr
+            }
+            return null
+          },
           Complete: (n) =>
             register({
               _tag: "Complete",
@@ -368,6 +523,28 @@ export const formatFlowProgram = (program: FlowProgram): string => {
         },
         Simulate: (i) => {
           lines.push(`${pad}SIMULATE ${i.id} -> sim:${i.simulationId}`)
+        },
+        Tick: (i) => {
+          lines.push(`${pad}TICK ${i.id} (+${i.amount} virtual)`)
+        },
+        Interrupt: (i) => {
+          const guard = i.predicateId ? ` IF ${i.predicateId}` : ""
+          lines.push(
+            `${pad}INTERRUPT ${i.id}${guard} -> spec:${i.specId} (cancelIf=${i.cancelledPredicateId})`
+          )
+          lines.push(`${pad}  BODY`)
+          render(i.body, indent + 2)
+          if (i.onCancel !== null) {
+            lines.push(`${pad}  ON_CANCEL`)
+            render(i.onCancel, indent + 2)
+          }
+        },
+        Parallel: (i) => {
+          lines.push(`${pad}PARALLEL ${i.id} (merge:${i.mergeId})`)
+          for (const b of i.branches) {
+            lines.push(`${pad}  BRANCH ${b.branchId}`)
+            render(b.entryId, indent + 2)
+          }
         },
         Complete: (i) => {
           lines.push(`${pad}COMPLETE ${i.id}`)

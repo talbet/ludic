@@ -258,6 +258,14 @@ export const sanitizeErrorForViewer = <S, Obs>(
       NestedSimulationError: () => ({
         code: "NestedSimulationError",
         message: "Nested simulation failed to complete"
+      }),
+      ParallelMergeConflictError: () => ({
+        code: "ParallelMergeConflictError",
+        message: "Parallel branches conflicted during merge"
+      }),
+      PersistenceError: () => ({
+        code: "PersistenceError",
+        message: "Session persistence operation failed"
       })
     })
   )
@@ -274,6 +282,7 @@ export interface PlayerObservation<Obs> {
   readonly status: SnapshotStatus
   readonly revision: number
   readonly logicalTime: number
+  readonly virtualTime?: number
   readonly observation: Obs
   readonly formattedObservation: string
   readonly pendingWindows: readonly DecisionWindow[]
@@ -417,15 +426,23 @@ export const observeSnapshot = <S, Obs>(
   const legalActions = Match.value(viewer).pipe(
     Match.tagsExhaustive({
       Privileged: () => {
-        const win = snapshot.pending[0]
-        if (!win) return []
-        const subs = win.submissions ?? {}
-        const active =
-          win.mode === "simultaneous"
-            ? win.participants.find((p) => !Object.hasOwn(subs, p)) ??
-              win.participants[0]
-            : win.participants[0]
-        return active ? legalActionsForPlayer(game, snapshot, active) : []
+        const collected: LegalActionGroup[] = []
+        for (const win of snapshot.pending) {
+          const subs = win.submissions ?? {}
+          const active =
+            win.mode === "simultaneous"
+              ? win.participants.find((p) => !Object.hasOwn(subs, p)) ??
+                win.participants[0]
+              : win.participants[0]
+          if (active) {
+            collected.push(
+              ...legalActionsForPlayer(game, snapshot, active).filter(
+                (g) => g.windowId === win.windowId
+              )
+            )
+          }
+        }
+        return collected
       },
       Player: (v) => legalActionsForPlayer(game, snapshot, v.playerId),
       Public: () => [] as readonly LegalActionGroup[]
@@ -440,6 +457,13 @@ export const observeSnapshot = <S, Obs>(
         ? game.getOutcome(snapshot.world)
         : null
 
+  const visibleVirtualTime =
+    viewer._tag === "Privileged"
+      ? snapshot.virtualTime
+      : snapshot.publicVirtualTime !== undefined
+        ? (snapshot.publicVirtualTime ?? undefined)
+        : snapshot.virtualTime
+
   return {
     gameId: snapshot.gameId,
     gameVersion: snapshot.gameVersion,
@@ -447,6 +471,7 @@ export const observeSnapshot = <S, Obs>(
     status: snapshot.status,
     revision: viewer._tag === "Privileged" ? snapshot.revision : publicRevision,
     logicalTime: viewer._tag === "Privileged" ? snapshot.logicalTime : publicLogicalTime,
+    ...(visibleVirtualTime !== undefined ? { virtualTime: visibleVirtualTime } : {}),
     observation,
     formattedObservation: formatObservationFallback(game, snapshot, observation, viewer),
     pendingWindows,
@@ -689,62 +714,66 @@ const playObservationRollout = <S, Obs>(
     }
 
     while (current.status === "waiting" && decisions < options.maxDecisions) {
-      const win = current.pending[0]
-      if (!win) break
+      if (current.pending.length === 0) break
 
-      // Consult each eligible unsubmitted participant's policy (even if payload discovery is empty)
-      const subs = win.submissions ?? {}
-      const candidatePlayers =
-        win.mode === "simultaneous"
-          ? win.participants.filter((p) => !Object.hasOwn(subs, p))
-          : win.participants
-
+      // Consult each eligible unsubmitted participant across all open windows (supports Flow.parallel)
       let pickedAction: { readonly playerId: string; readonly choice: PolicyChoice } | null = null
-      for (const pid of candidatePlayers) {
-        const actingViewer = ViewerConstructors.player(pid)
-        const isOriginPlayer =
-          options.originViewer._tag === "Player" &&
-          options.originViewer.playerId === pid
-        const seqOffset = isOriginPlayer
-          ? options.originEvents.reduce((max, ev) => Math.max(max, ev.seq), 0)
-          : 0
-        const logicalTimeOffset = isOriginPlayer
-          ? options.originEvents.reduce((max, ev) => Math.max(max, ev.logicalTime), 0)
-          : 0
-        const projectedSim = projectEventsForViewer(game, simulatedEvents, actingViewer, {
-          seqOffset,
-          logicalTimeOffset
-        })
-        const baseObs = observeSnapshot(game, current, actingViewer)
-        const visibleHistory = isOriginPlayer
-          ? [...options.originEvents, ...projectedSim]
-          : projectedSim
-        const obs: PlayerObservation<Obs> = {
-          ...baseObs,
-          events: visibleHistory
+      for (const win of current.pending) {
+        const subs = win.submissions ?? {}
+        const candidatePlayers =
+          win.mode === "simultaneous"
+            ? win.participants.filter((p) => !Object.hasOwn(subs, p))
+            : win.participants
+
+        for (const pid of candidatePlayers) {
+          const actingViewer = ViewerConstructors.player(pid)
+          const isOriginPlayer =
+            options.originViewer._tag === "Player" &&
+            options.originViewer.playerId === pid
+          const seqOffset = isOriginPlayer
+            ? options.originEvents.reduce((max, ev) => Math.max(max, ev.seq), 0)
+            : 0
+          const logicalTimeOffset = isOriginPlayer
+            ? options.originEvents.reduce((max, ev) => Math.max(max, ev.logicalTime), 0)
+            : 0
+          const projectedSim = projectEventsForViewer(game, simulatedEvents, actingViewer, {
+            seqOffset,
+            logicalTimeOffset
+          })
+          const baseObs = observeSnapshot(game, current, actingViewer)
+          const visibleHistory = isOriginPlayer
+            ? [...options.originEvents, ...projectedSim]
+            : projectedSim
+          const obs: PlayerObservation<Obs> = {
+            ...baseObs,
+            events: visibleHistory
+          }
+          const policy = Object.hasOwn(options.policiesByPlayer, pid)
+            ? options.policiesByPlayer[pid]!
+            : options.defaultPolicy
+          const picked = policy.choose({ observation: obs, prng: policyPrng })
+          policyPrng = picked.nextPrng
+          if (picked.choice !== null) {
+            pickedAction = { playerId: pid, choice: picked.choice }
+            break
+          }
         }
-        const policy = Object.hasOwn(options.policiesByPlayer, pid)
-          ? options.policiesByPlayer[pid]!
-          : options.defaultPolicy
-        const picked = policy.choose({ observation: obs, prng: policyPrng })
-        policyPrng = picked.nextPrng
-        if (picked.choice !== null) {
-          pickedAction = { playerId: pid, choice: picked.choice }
-          break
-        }
+        if (pickedAction !== null) break
       }
 
       if (pickedAction === null) {
-        // All eligible participants' policies declined (e.g. DeadlineOnly or affordable Dutch tick)
-        if (win.deadlineAtMs !== undefined && win.deadlineAtMs !== null) {
+        const dlWin = current.pending.find(
+          (w) => w.deadlineAtMs !== undefined && w.deadlineAtMs !== null
+        )
+        if (dlWin && dlWin.deadlineAtMs !== undefined && dlWin.deadlineAtMs !== null) {
           decisions++
           const dlStep = yield* triggerDeadline(
             game,
             current,
             {
               id: `bsim-dl-${decisions}-${current.revision}`,
-              windowId: win.windowId,
-              observedAtMs: win.deadlineAtMs
+              windowId: dlWin.windowId,
+              observedAtMs: dlWin.deadlineAtMs
             },
             {
               ...(options.stepBudget !== undefined ? { budget: options.stepBudget } : {})

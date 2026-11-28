@@ -180,6 +180,25 @@ export class NestedSimulationError extends Schema.TaggedError<NestedSimulationEr
   }
 ) {}
 
+export class ParallelMergeConflictError extends Schema.TaggedError<ParallelMergeConflictError>()(
+  "ParallelMergeConflictError",
+  {
+    mergeId: Schema.String,
+    instructionId: Schema.String,
+    conflictingBranches: Schema.Array(Schema.String),
+    reason: Schema.String
+  }
+) {}
+
+export class PersistenceError extends Schema.TaggedError<PersistenceError>()(
+  "PersistenceError",
+  {
+    sessionId: Schema.String,
+    code: Schema.Literals(["NotFound", "VersionConflict", "CorruptedData", "StorageFailure"]),
+    message: Schema.String
+  }
+) {}
+
 export type GameError =
   | InvalidFlowProgramError
   | SnapshotVersionMismatchError
@@ -203,3 +222,5 @@ export type GameError =
   | DeadlineNotReachedError
   | TriggerBudgetExceededError
   | NestedSimulationError
+  | ParallelMergeConflictError
+  | PersistenceError
