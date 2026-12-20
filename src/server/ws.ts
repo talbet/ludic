@@ -128,6 +128,19 @@ export interface LudicServerOptions {
   readonly maxOutboundFrames?: number
   readonly maxOutboundBufferedBytes?: number
   readonly outboundSendTimeoutMs?: number
+  /**
+   * Optional custom HTTP route handler invoked before the default 404 response.
+   * Return `true` when the request has been handled.
+   */
+  readonly customHttpHandler?: (ctx: {
+    readonly req: http.IncomingMessage
+    readonly res: http.ServerResponse
+    readonly method: string
+    readonly pathname: string
+    readonly matchServer: MatchServer
+    readonly readJsonBody: () => Promise<Record<string, unknown>>
+    readonly sendJson: (statusCode: number, body: unknown) => void
+  }) => Promise<boolean> | boolean
 }
 
 export interface RunningLudicServer {
@@ -411,6 +424,19 @@ export const startLudicServer = async (
         }
         sendJsonResponse(res, 200, { match })
         return
+      }
+
+      if (options.customHttpHandler) {
+        const handled = await options.customHttpHandler({
+          req,
+          res,
+          method,
+          pathname,
+          matchServer,
+          readJsonBody: () => readJsonBody(req, maxHttpBodyBytes),
+          sendJson: (statusCode, body) => sendJsonResponse(res, statusCode, body)
+        })
+        if (handled) return
       }
 
       sendJsonResponse(res, 404, { error: "Not found" })

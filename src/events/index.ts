@@ -1,5 +1,5 @@
 import { Effect, Match } from "effect"
-import { TriggerBudgetExceededError } from "../core/errors.js"
+import { ChanceError, TriggerBudgetExceededError } from "../core/errors.js"
 import {
   cloneStrictJson,
   EventVisibility as EventVisibilityConstructors,
@@ -8,6 +8,7 @@ import {
   type Json,
   type RuleSource
 } from "../core/types.js"
+import type { DynamicChanceSampler } from "../probability/index.js"
 
 // ---------------------------------------------------------------------------
 // Deterministic Event & Trigger Queue Primitives
@@ -101,6 +102,21 @@ export interface ReplacementRule<S> {
   readonly apply: (world: S, event: TriggerEvent) => ReplacementOutcome
 }
 
+export type TriggerQueueError = TriggerBudgetExceededError | ChanceError
+
+export interface EventHandlerContext {
+  readonly virtualTime: number
+  readonly processedEvents: number
+  readonly chance?: DynamicChanceSampler
+}
+
+export interface EventHandlerResult<S> {
+  readonly world: S
+  readonly emittedEvents?: readonly QueuedTriggerInput[]
+  readonly domainEvents?: readonly DomainEventInput[]
+  readonly stop?: boolean
+}
+
 /**
  * Primary deterministic handler for a queued event type.
  */
@@ -113,13 +129,11 @@ export interface EventHandler<S> {
   readonly source?: RuleSource
   readonly apply: (
     world: S,
-    event: TriggerEvent
-  ) => {
-    readonly world: S
-    readonly emittedEvents?: readonly QueuedTriggerInput[]
-    readonly domainEvents?: readonly DomainEventInput[]
-    readonly stop?: boolean
-  }
+    event: TriggerEvent,
+    context: EventHandlerContext
+  ) =>
+    | EventHandlerResult<S>
+    | Effect.Effect<EventHandlerResult<S>, TriggerQueueError>
 }
 
 /**
@@ -133,6 +147,7 @@ export interface TriggerExecutionContext<S> {
   readonly snapshotWorld: S
   readonly virtualTime: number
   readonly processedEvents: number
+  readonly chance?: DynamicChanceSampler
 }
 
 /**
@@ -161,7 +176,9 @@ export interface TriggerRule<S> {
     world: S,
     event: TriggerEvent,
     context: TriggerExecutionContext<S>
-  ) => TriggerEffectResult<S>
+  ) =>
+    | TriggerEffectResult<S>
+    | Effect.Effect<TriggerEffectResult<S>, TriggerQueueError>
 }
 
 /**
@@ -200,6 +217,8 @@ export interface TriggerQueueInput<S> {
   readonly triggers?: readonly TriggerRule<S>[]
   readonly isTerminal?: (world: S) => boolean
   readonly policy?: TriggerQueuePolicy
+  /** Optional recorded dynamic chance sampler forwarded to handlers and triggers. */
+  readonly chance?: DynamicChanceSampler
 }
 
 /**
@@ -258,9 +277,8 @@ const popHighestPriority = (
  */
 export const resolveTriggerQueue = <S>(
   input: TriggerQueueInput<S>
-): Effect.Effect<TriggerResolutionResult<S>, TriggerBudgetExceededError> =>
-  Effect.suspend(
-    (): Effect.Effect<TriggerResolutionResult<S>, TriggerBudgetExceededError> => {
+): Effect.Effect<TriggerResolutionResult<S>, TriggerQueueError> =>
+  Effect.gen(function* () {
     const maxEvents = input.policy?.maxEvents ?? 500
     const maxReplacementDepth = input.policy?.maxReplacementDepth ?? 32
     const simultaneousSemantics = input.policy?.simultaneousSemantics ?? "sequential"
@@ -269,50 +287,42 @@ export const resolveTriggerQueue = <S>(
     const recordResolvedEvents = input.policy?.recordResolvedEvents ?? true
 
     if (!Number.isInteger(maxEvents) || maxEvents <= 0) {
-      return Effect.fail(
-        new TriggerBudgetExceededError({
-          limit: 0,
-          lastEventType: "none",
-          processedEvents: 0,
-          message: `TriggerQueuePolicy.maxEvents must be a positive integer, got ${String(maxEvents)}`
-        })
-      )
+      return yield* new TriggerBudgetExceededError({
+        limit: 0,
+        lastEventType: "none",
+        processedEvents: 0,
+        message: `TriggerQueuePolicy.maxEvents must be a positive integer, got ${String(maxEvents)}`
+      })
     }
 
     if (!Number.isInteger(maxReplacementDepth) || maxReplacementDepth <= 0) {
-      return Effect.fail(
-        new TriggerBudgetExceededError({
-          limit: 0,
-          lastEventType: "none",
-          processedEvents: 0,
-          message: `TriggerQueuePolicy.maxReplacementDepth must be a positive integer, got ${String(maxReplacementDepth)}`
-        })
-      )
+      return yield* new TriggerBudgetExceededError({
+        limit: 0,
+        lastEventType: "none",
+        processedEvents: 0,
+        message: `TriggerQueuePolicy.maxReplacementDepth must be a positive integer, got ${String(maxReplacementDepth)}`
+      })
     }
 
     for (const rep of input.replacements ?? []) {
       if (rep.priority !== undefined && !Number.isFinite(rep.priority)) {
-        return Effect.fail(
-          new TriggerBudgetExceededError({
-            limit: maxEvents,
-            lastEventType: "none",
-            processedEvents: 0,
-            message: `ReplacementRule "${rep.id}" has non-finite priority: ${String(rep.priority)}`
-          })
-        )
+        return yield* new TriggerBudgetExceededError({
+          limit: maxEvents,
+          lastEventType: "none",
+          processedEvents: 0,
+          message: `ReplacementRule "${rep.id}" has non-finite priority: ${String(rep.priority)}`
+        })
       }
     }
 
     for (const trig of input.triggers ?? []) {
       if (trig.priority !== undefined && !Number.isFinite(trig.priority)) {
-        return Effect.fail(
-          new TriggerBudgetExceededError({
-            limit: maxEvents,
-            lastEventType: "none",
-            processedEvents: 0,
-            message: `TriggerRule "${trig.id}" has non-finite priority: ${String(trig.priority)}`
-          })
-        )
+        return yield* new TriggerBudgetExceededError({
+          limit: maxEvents,
+          lastEventType: "none",
+          processedEvents: 0,
+          message: `TriggerRule "${trig.id}" has non-finite priority: ${String(trig.priority)}`
+        })
       }
     }
 
@@ -468,7 +478,7 @@ export const resolveTriggerQueue = <S>(
 
     for (const init of input.initialEvents) {
       const enqErr = enqueue(init, init.virtualTime ?? 0, 0)
-      if (enqErr) return Effect.fail(enqErr)
+      if (enqErr) return yield* enqErr
     }
 
     let world = input.world
@@ -532,7 +542,7 @@ export const resolveTriggerQueue = <S>(
 
     while (queue.length > 0) {
       if (input.isTerminal?.(world)) {
-        return Effect.succeed({
+        return {
           status: "terminal" as const,
           world,
           trace,
@@ -541,14 +551,14 @@ export const resolveTriggerQueue = <S>(
           remainingQueue: [...queue].sort((a, b) =>
             compareQueuedEvents(a, b, tieBreak)
           )
-        })
+        }
       }
 
       const event = popHighestPriority(queue, tieBreak)
       currentVirtualTime = Math.max(currentVirtualTime, event.virtualTime)
 
       if (processedEvents >= maxEvents) {
-        return handleBudgetLimit(
+        return yield* handleBudgetLimit(
           maxEvents,
           event,
           `Trigger queue exceeded maxEvents limit (${maxEvents}) while processing "${event.type}"`
@@ -567,6 +577,9 @@ export const resolveTriggerQueue = <S>(
 
         const outcome = rep.apply(world, cloneEventForCallback(event))
         let enqueueFailure: TriggerBudgetExceededError | null = null
+        const setEnqueueFailure = (err: TriggerBudgetExceededError): void => {
+          enqueueFailure = err
+        }
         const action = Match.value(outcome).pipe(
           Match.tagsExhaustive({
             Keep: () => "keep" as const,
@@ -591,7 +604,7 @@ export const resolveTriggerQueue = <S>(
                 ...(rep.source ? { source: rep.source } : {}),
                 visibility: diagnosticVisibility
               })
-              if (tErr) enqueueFailure = tErr
+              if (tErr) setEnqueueFailure(tErr)
               return "cancel" as const
             },
             Replace: (r) => {
@@ -604,12 +617,14 @@ export const resolveTriggerQueue = <S>(
                 try {
                   cloneVisibility(nextEv.visibility)
                 } catch (err) {
-                  enqueueFailure = new TriggerBudgetExceededError({
-                    limit: maxEvents,
-                    lastEventType: nextEv.type,
-                    processedEvents,
-                    message: `Replacement event "${nextEv.type}" has invalid visibility: ${String(err)}`
-                  })
+                  setEnqueueFailure(
+                    new TriggerBudgetExceededError({
+                      limit: maxEvents,
+                      lastEventType: nextEv.type,
+                      processedEvents,
+                      message: `Replacement event "${nextEv.type}" has invalid visibility: ${String(err)}`
+                    })
+                  )
                   return "replace" as const
                 }
               }
@@ -643,7 +658,7 @@ export const resolveTriggerQueue = <S>(
                 visibility: diagnosticVisibility
               })
               if (tErr) {
-                enqueueFailure = tErr
+                setEnqueueFailure(tErr)
                 return "replace" as const
               }
               for (const nextEv of r.events) {
@@ -667,7 +682,7 @@ export const resolveTriggerQueue = <S>(
                   currentDepth + 1
                 )
                 if (enqErr) {
-                  enqueueFailure = enqErr
+                  setEnqueueFailure(enqErr)
                   break
                 }
               }
@@ -676,11 +691,12 @@ export const resolveTriggerQueue = <S>(
           })
         )
 
-        if (enqueueFailure) {
-          return Effect.fail(enqueueFailure)
+        const pendingFailure = enqueueFailure as TriggerBudgetExceededError | null
+        if (pendingFailure !== null) {
+          return yield* pendingFailure
         }
         if (action === "depth-exceeded") {
-          return handleBudgetLimit(
+          return yield* handleBudgetLimit(
             maxReplacementDepth,
             event,
             `Replacement chain depth exceeded limit (${maxReplacementDepth}) on event "${event.type}" via rule "${rep.id}"`
@@ -700,7 +716,13 @@ export const resolveTriggerQueue = <S>(
       let stopAfterHandler = false
       const handler = handlerMap.get(event.type)
       if (handler) {
-        const res = handler.apply(world, cloneEventForCallback(event))
+        const handlerCtx: EventHandlerContext = {
+          virtualTime: event.virtualTime,
+          processedEvents,
+          ...(input.chance !== undefined ? { chance: input.chance } : {})
+        }
+        const rawRes = handler.apply(world, cloneEventForCallback(event), handlerCtx)
+        const res = Effect.isEffect(rawRes) ? yield* rawRes : rawRes
         world = res.world
         if (recordResolvedEvents) {
           const tErr = pushTrace({
@@ -710,7 +732,7 @@ export const resolveTriggerQueue = <S>(
             ...(event.source ? { source: event.source } : handler.source ? { source: handler.source } : {}),
             ...(event.visibility ? { visibility: event.visibility } : {})
           })
-          if (tErr) return Effect.fail(tErr)
+          if (tErr) return yield* tErr
         }
         if (res.domainEvents) {
           for (const de of res.domainEvents) {
@@ -719,7 +741,7 @@ export const resolveTriggerQueue = <S>(
               ...(de.ruleId ? {} : { ruleId: handler.id }),
               ...(de.source ? {} : handler.source ? { source: handler.source } : {})
             })
-            if (tErr) return Effect.fail(tErr)
+            if (tErr) return yield* tErr
           }
         }
         if (res.emittedEvents) {
@@ -732,7 +754,7 @@ export const resolveTriggerQueue = <S>(
               event.virtualTime,
               0
             )
-            if (enqErr) return Effect.fail(enqErr)
+            if (enqErr) return yield* enqErr
           }
         }
         stopAfterHandler = res.stop ?? false
@@ -744,11 +766,11 @@ export const resolveTriggerQueue = <S>(
           ...(event.source ? { source: event.source } : {}),
           ...(event.visibility ? { visibility: event.visibility } : {})
         })
-        if (tErr) return Effect.fail(tErr)
+        if (tErr) return yield* tErr
       }
 
       if (stopAfterHandler || input.isTerminal?.(world)) {
-        return Effect.succeed({
+        return {
           status: "terminal" as const,
           world,
           trace,
@@ -757,7 +779,7 @@ export const resolveTriggerQueue = <S>(
           remainingQueue: [...queue].sort((a, b) =>
             compareQueuedEvents(a, b, tieBreak)
           )
-        })
+        }
       }
 
       // 3. Reactive Trigger phase (ordered by priority DESC, id ASC)
@@ -803,9 +825,11 @@ export const resolveTriggerQueue = <S>(
             snapshotWorld:
               simultaneousSemantics === "snapshot" ? tierSnapshotWorld : world,
             virtualTime: event.virtualTime,
-            processedEvents
+            processedEvents,
+            ...(input.chance !== undefined ? { chance: input.chance } : {})
           }
-          const trigRes = trig.apply(world, cloneEventForCallback(event), ctx)
+          const rawTrigRes = trig.apply(world, cloneEventForCallback(event), ctx)
+          const trigRes = Effect.isEffect(rawTrigRes) ? yield* rawTrigRes : rawTrigRes
           world = trigRes.world
           if (trigRes.domainEvents) {
             for (const de of trigRes.domainEvents) {
@@ -814,7 +838,7 @@ export const resolveTriggerQueue = <S>(
                 ...(de.ruleId ? {} : { ruleId: trig.id }),
                 ...(de.source ? {} : trig.source ? { source: trig.source } : {})
               })
-              if (tErr) return Effect.fail(tErr)
+              if (tErr) return yield* tErr
             }
           }
           if (trigRes.emittedEvents) {
@@ -827,21 +851,21 @@ export const resolveTriggerQueue = <S>(
                 event.virtualTime,
                 0
               )
-              if (enqErr) return Effect.fail(enqErr)
+              if (enqErr) return yield* enqErr
             }
           }
         }
       }
     }
 
-    return Effect.succeed({
+    return {
       status: input.isTerminal?.(world) ? ("terminal" as const) : ("drained" as const),
       world,
       trace,
       processedEvents,
       virtualTime: currentVirtualTime,
       remainingQueue: []
-    })
+    }
   })
 
 // ---------------------------------------------------------------------------

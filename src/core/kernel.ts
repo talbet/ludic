@@ -9,6 +9,7 @@ import {
 } from "../actions/index.js"
 import {
   ChanceService,
+  createDynamicChanceSampler,
   createPrngState,
   Distribution,
   forkPrng
@@ -675,10 +676,22 @@ export const advance = <S>(
                   message: `Missing transition "${transInstr.transitionId}"`
                 })
               }
-              const rawResult = trans.apply(snapshot.world, transInstr.args)
+              const chanceSession = createDynamicChanceSampler(
+                chanceService,
+                snapshot.randomState,
+                transInstr.id
+              )
+              const rawResult = trans.apply(snapshot.world, transInstr.args, {
+                instructionId: transInstr.id,
+                chance: chanceSession.sampler
+              })
               const result = Effect.isEffect(rawResult)
                 ? yield* (rawResult as Effect.Effect<TransitionApplyOutput<S>, GameError>)
                 : rawResult
+              const drawnRecords = chanceSession.getRecords()
+              if (drawnRecords.length > 0) {
+                chanceRecords.push(...drawnRecords)
+              }
               const mappedEvents = (result.events ?? []).map((e) => ({
                 ...e,
                 ...(e.ruleId ? {} : { ruleId: trans.id }),
@@ -698,6 +711,7 @@ export const advance = <S>(
               snapshot = {
                 ...snapshot,
                 world: result.world,
+                randomState: chanceSession.getRandomState(),
                 frames: snapshot.frames.slice(0, -1),
                 revision: snapshot.revision + 1,
                 logicalTime: nextLogicalTime,

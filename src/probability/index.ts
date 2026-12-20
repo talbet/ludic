@@ -786,3 +786,165 @@ export class ChanceService extends Context.Service<
       })
     )
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic / Mid-Resolution Recorded Chance Sampler
+// ---------------------------------------------------------------------------
+
+/**
+ * State-dependent, recorded randomness sampler passed to `TransitionSpec.apply`
+ * and optionally into `resolveTriggerQueue`. Every draw delegates to `ChanceService`
+ * (`seeded`, `live`, `fixed`, or `replay`), advances `randomState`, and emits a
+ * replay-verified `ChanceRecord`.
+ */
+export interface DynamicChanceSampler {
+  /** Sample from any explicit `Distribution<A>`, advancing `randomState` and recording a `ChanceRecord`. */
+  readonly sample: <A>(
+    distribution: Distribution<A>,
+    label?: string
+  ) => Effect.Effect<A, ChanceError>
+  /** Sample a uniform integer in `[min, max]` inclusive. When `min === max`, returns `min` without drawing. */
+  readonly int: (
+    min: number,
+    max: number,
+    label?: string
+  ) => Effect.Effect<number, ChanceError>
+  /** Sample a uniform element from a non-empty array. Fails with `ChanceError` if empty. */
+  readonly pick: <T>(
+    items: readonly T[],
+    label?: string
+  ) => Effect.Effect<T, ChanceError>
+  /** Deterministically Fisher-Yates shuffle `items` into a new array using recorded integer draws. */
+  readonly shuffle: <T>(
+    items: readonly T[],
+    label?: string
+  ) => Effect.Effect<readonly T[], ChanceError>
+  /** Sample a Bernoulli trial with probability `p` in `[0, 1]`. */
+  readonly chance: (
+    probability: number,
+    label?: string
+  ) => Effect.Effect<boolean, ChanceError>
+}
+
+export interface DynamicChanceSession {
+  readonly sampler: DynamicChanceSampler
+  readonly getRandomState: () => Json
+  readonly getRecords: () => readonly ChanceRecord[]
+}
+
+/**
+ * Creates a scoped `DynamicChanceSampler` backed by `ChanceService` for a single
+ * instruction execution (e.g. a `Flow.transition` running `resolveTriggerQueue`).
+ * Mutates only local session state; callers commit `getRandomState()` and `getRecords()`
+ * atomically once the transition succeeds.
+ */
+export const createDynamicChanceSampler = (
+  chanceService: Context.Service.Shape<typeof ChanceService>,
+  initialRandomState: Json,
+  baseInstructionId: string
+): DynamicChanceSession => {
+  let currentRandomState: Json = initialRandomState
+  let drawIndex = 0
+  const records: ChanceRecord[] = []
+
+  const sample = <A>(
+    distribution: Distribution<A>,
+    label?: string
+  ): Effect.Effect<A, ChanceError> =>
+    Effect.gen(function* () {
+      const idx = drawIndex
+      const drawInstructionId =
+        label !== undefined && label.length > 0
+          ? `${baseInstructionId}#${idx}:${label}`
+          : `${baseInstructionId}#${idx}`
+      const sampled = yield* chanceService.sample(
+        distribution,
+        currentRandomState,
+        drawInstructionId
+      )
+      drawIndex += 1
+      currentRandomState = sampled.nextRandomState
+      records.push(sampled.record)
+      return sampled.outcome
+    })
+
+  const int = (
+    min: number,
+    max: number,
+    label?: string
+  ): Effect.Effect<number, ChanceError> => {
+    if (!Number.isInteger(min) || !Number.isInteger(max) || max < min) {
+      return Effect.fail(
+        new ChanceError({
+          distributionId: label ? `dynamic:int:${label}` : "dynamic:int",
+          message: `DynamicChanceSampler.int requires integer min <= max, received [${String(min)}, ${String(max)}]`
+        })
+      )
+    }
+    if (min === max) {
+      return Effect.succeed(min)
+    }
+    const distId = label ? `dynamic:int:${label}[${min}..${max}]` : `dynamic:int[${min}..${max}]`
+    return sample(Distribution.uniformInt(distId, min, max), label)
+  }
+
+  const pick = <T>(
+    items: readonly T[],
+    label?: string
+  ): Effect.Effect<T, ChanceError> => {
+    if (items.length === 0) {
+      return Effect.fail(
+        new ChanceError({
+          distributionId: label ? `dynamic:pick:${label}` : "dynamic:pick",
+          message: "DynamicChanceSampler.pick requires a non-empty array"
+        })
+      )
+    }
+    if (items.length === 1) {
+      return Effect.succeed(items[0]!)
+    }
+    return Effect.map(int(0, items.length - 1, label), (idx) => items[idx]!)
+  }
+
+  const shuffle = <T>(
+    items: readonly T[],
+    label?: string
+  ): Effect.Effect<readonly T[], ChanceError> =>
+    Effect.gen(function* () {
+      const copy = [...items]
+      for (let i = copy.length - 1; i > 0; i--) {
+        const stepLabel = label ? `${label}[${i}]` : `shuffle[${i}]`
+        const j = yield* int(0, i, stepLabel)
+        if (j !== i) {
+          const tmp = copy[i]!
+          copy[i] = copy[j]!
+          copy[j] = tmp
+        }
+      }
+      return copy
+    })
+
+  const chance = (
+    probability: number,
+    label?: string
+  ): Effect.Effect<boolean, ChanceError> => {
+    if (!Number.isFinite(probability) || probability < 0 || probability > 1) {
+      return Effect.fail(
+        new ChanceError({
+          distributionId: label ? `dynamic:chance:${label}` : "dynamic:chance",
+          message: `DynamicChanceSampler.chance requires probability in [0, 1], received ${String(probability)}`
+        })
+      )
+    }
+    if (probability === 0) return Effect.succeed(false)
+    if (probability === 1) return Effect.succeed(true)
+    const distId = label ? `dynamic:bernoulli:${label}` : `dynamic:bernoulli(${probability})`
+    return sample(Distribution.bernoulli(distId, probability), label)
+  }
+
+  return {
+    sampler: { sample, int, pick, shuffle, chance },
+    getRandomState: () => currentRandomState,
+    getRecords: () => records
+  }
+}

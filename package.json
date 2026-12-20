@@ -161,7 +161,7 @@
     "play:market": "bun run src/devtools/play.ts market-maker"
   },
   "dependencies": {
-    "effect": "^4.1.6",
+    "effect": "^4.2.1",
     "ws": "^8.23.1"
   },
   "devDependencies": {

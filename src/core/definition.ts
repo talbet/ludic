@@ -24,6 +24,7 @@ import {
   type AnyDistribution,
   type Distribution,
   type DistributionManifest,
+  type DynamicChanceSampler,
   type PrngState
 } from "../probability/index.js"
 import { InvalidFlowProgramError, type GameError } from "./errors.js"
@@ -53,13 +54,19 @@ export type TransitionApplyOutput<S> = {
   readonly events?: readonly DomainEventInput[]
 }
 
+export interface TransitionContext {
+  readonly instructionId: string
+  readonly chance: DynamicChanceSampler
+}
+
 export interface TransitionSpec<S> {
   readonly id: string
   readonly description: string
   readonly source?: RuleSource
   readonly apply: (
     world: S,
-    args: Json
+    args: Json,
+    context?: TransitionContext
   ) =>
     | TransitionApplyOutput<S>
     | Effect.Effect<TransitionApplyOutput<S>, GameError>
